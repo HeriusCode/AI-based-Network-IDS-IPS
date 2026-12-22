@@ -67,7 +67,15 @@ def _clean_value(value: object) -> object:
 
 
 class DetectionCsvWorker(QRunnable):
-    """Stream a CSV in batches and retain only alert rows for the UI."""
+    """Analyse a representative sample and retain only alert rows for the UI.
+
+    Large CIC captures group attacks in particular parts of the file. Reading
+    only the first ``max_rows`` therefore produces a heavily biased sample
+    (the PortScan capture is a notable example).  The worker first counts the
+    source rows, then selects evenly spaced rows across the complete capture.
+    This keeps API work bounded while allowing every part of the CSV to be
+    represented.
+    """
 
     def __init__(
         self,
@@ -98,6 +106,13 @@ class DetectionCsvWorker(QRunnable):
         if not self.path.exists():
             raise FileNotFoundError(f"Không tìm thấy CSV: {self.path}")
 
+        source_total_rows = self._count_rows()
+        if source_total_rows == 0:
+            raise ValueError("CSV không có dòng dữ liệu để phân tích.")
+        sample_size = min(source_total_rows, self.max_rows)
+        selected_rows = self._uniform_sample_indexes(source_total_rows, sample_size)
+        selected_position = 0
+
         total = benign = attack = high = 0
         score_sum = 0.0
         model_version = "unknown"
@@ -112,7 +127,17 @@ class DetectionCsvWorker(QRunnable):
         try:
             reader = csv.DictReader(handle)
             batch: list[dict[str, Any]] = []
+            valid_row_index = 0
             for raw in reader:
+                if not self._has_data(raw):
+                    continue
+                if selected_position >= sample_size:
+                    break
+                if valid_row_index != selected_rows[selected_position]:
+                    valid_row_index += 1
+                    continue
+                selected_position += 1
+                valid_row_index += 1
                 record = {
                     FEATURE_RENAMES.get(str(key).strip(), str(key).strip()): _clean_value(value)
                     for key, value in raw.items()
@@ -128,12 +153,9 @@ class DetectionCsvWorker(QRunnable):
                     alerts.extend(stats["alerts"][: max(0, self.max_visible_alerts - len(alerts))])
                     attack_types.update(stats["attack_types"])
                     trend.append([stats["benign"], stats["attack"]])
-                    self.signals.progress.emit(total, self.max_rows)
-                if total + len(batch) >= self.max_rows:
-                    break
+                    self.signals.progress.emit(total, sample_size)
 
-            if batch and total < self.max_rows:
-                batch = batch[: self.max_rows - total]
+            if batch:
                 stats = self._process_batch(batch, len(alerts))
                 total, benign, attack, high, score_sum, model_version = self._merge(
                     stats, total, benign, attack, high, score_sum, model_version
@@ -141,7 +163,7 @@ class DetectionCsvWorker(QRunnable):
                 alerts.extend(stats["alerts"][: max(0, self.max_visible_alerts - len(alerts))])
                 attack_types.update(stats["attack_types"])
                 trend.append([stats["benign"], stats["attack"]])
-                self.signals.progress.emit(total, self.max_rows)
+                self.signals.progress.emit(total, sample_size)
         finally:
             if not handle.closed:
                 handle.close()
@@ -159,9 +181,33 @@ class DetectionCsvWorker(QRunnable):
             "attack_types": dict(attack_types),
             "trend": trend[-32:],
             "model_version": model_version,
-            "limited": total >= self.max_rows,
+            "limited": source_total_rows > sample_size,
             "max_rows": self.max_rows,
+            "source_total_rows": source_total_rows,
+            "sampling_method": "uniform" if source_total_rows > sample_size else "all",
         }
+
+    def _count_rows(self) -> int:
+        """Count data records with the same CSV parser used for analysis."""
+        with self.path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+            return sum(1 for row in csv.DictReader(handle) if self._has_data(row))
+
+    @staticmethod
+    def _has_data(row: dict[str | None, Any]) -> bool:
+        """Ignore separator-only/empty records present in some CIC CSV files."""
+        return any(value is not None and str(value).strip() for value in row.values())
+
+    @staticmethod
+    def _uniform_sample_indexes(source_size: int, sample_size: int) -> list[int]:
+        """Return the midpoint of each equal-width stratum in source order."""
+        if source_size <= 0 or sample_size <= 0:
+            return []
+        if sample_size >= source_size:
+            return list(range(source_size))
+        return [
+            ((2 * position + 1) * source_size) // (2 * sample_size)
+            for position in range(sample_size)
+        ]
 
     def _process_batch(self, batch: list[dict[str, Any]], alert_offset: int) -> dict[str, Any]:
         response = self.client.detect(batch)

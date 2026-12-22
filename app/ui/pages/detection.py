@@ -811,7 +811,12 @@ class DetectionPage(QScrollArea):
         self.detection_badge.setText(f"{attack:,} phát hiện")
         visible = len(result["alerts"])
         cap_note = f"; hiển thị {visible:,}" if visible < attack else ""
-        limit_note = f"; giới hạn {result['max_rows']:,} dòng" if result.get("limited") else ""
+        source_total = int(result.get("source_total_rows", total))
+        limit_note = (
+            f"; lấy mẫu trải đều {total:,}/{source_total:,} dòng"
+            if result.get("limited")
+            else ""
+        )
         self.result_count.setText(
             f"Đã phân tích {total:,} flow · model {result['model_version']}{cap_note}{limit_note}"
         )

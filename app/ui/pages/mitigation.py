@@ -224,6 +224,7 @@ class MitigationPage(QScrollArea):
         self.mitigation_service = mitigation_service
         self._rules: list[dict] = []
         self._all_rules: list[dict] = []
+        self._last_confirmed_rules: list[dict] = []
         self._last_rule_packets: dict[str, int] = {}
         self._rule_last_match: dict[str, float] = {}
         self._os_collector = NetworkMetricsCollector()
@@ -732,17 +733,33 @@ class MitigationPage(QScrollArea):
 
     def _snapshot_changed(self, snapshot: dict) -> None:
         health = snapshot.get("health", {})
-        connected = health.get("status") == "ok" and bool(health.get("ovs_connected"))
+        confirmed = health.get("status") == "ok" and bool(health.get("ovs_connected"))
+        connected = bool(snapshot.get("_connection_stable", confirmed))
         enabled = bool(health.get("enabled"))
         self._set_mode_display(connected, enabled)
-        self.subtitle.setText(
-            "Quản lý chính sách bảo vệ mạng  •  OS-Ken + OVS OpenFlow 1.3 đã kết nối"
-            if connected else "Quản lý chính sách bảo vệ mạng  •  Chưa có OVS kết nối OS-Ken"
-        )
+        if confirmed:
+            self.subtitle.setText("Quản lý chính sách bảo vệ mạng  •  OS-Ken + OVS OpenFlow 1.3 đã kết nối")
+        elif connected:
+            self.ips_toggle.setText("●  ĐANG XÁC MINH IPS")
+            self.ips_toggle.setEnabled(False)
+            self.pause_button.setEnabled(False)
+            self.mode_button.setEnabled(False)
+            self.subtitle.setText("Quản lý chính sách bảo vệ mạng  •  Đang xác minh kết nối OVS")
+        else:
+            self.subtitle.setText("Quản lý chính sách bảo vệ mạng  •  Chưa có OVS kết nối OS-Ken")
         rules = list(snapshot.get("rules", []))
+        if confirmed:
+            self._last_confirmed_rules = [dict(rule) for rule in rules]
+        elif not rules and self._last_confirmed_rules:
+            rules = [dict(rule) for rule in self._last_confirmed_rules]
+        if not confirmed:
+            rules = [{**rule, "display_stale": True} for rule in rules]
         self._update_rule_activity(rules)
         audit = list(snapshot.get("audit", []))
         self._render_rules(rules)
+        if not confirmed and rules:
+            self.rules_badge.setText("Chưa xác minh")
+            self.rule_count.setText("Danh sách rule từ lần kết nối OVS gần nhất · đang xác minh trạng thái")
         self._render_audit(audit)
         active = sum(rule.get("status") == "active" for rule in rules)
         blocking_rules = sum(
@@ -763,7 +780,7 @@ class MitigationPage(QScrollArea):
         )
         for card, (value, label, spark) in zip(self.metric_cards, values):
             card.set_data(value, label, float(spark))
-        self.mitigation_chart.has_enforcement = bool(active)
+        self.mitigation_chart.has_enforcement = confirmed and bool(active)
         self._update_traffic_visuals(snapshot)
         self.mitigation_chart.update()
 
@@ -904,6 +921,9 @@ class MitigationPage(QScrollArea):
             if is_active:
                 status = "Đang khớp gói" if rule.get("recent_match") else "Chờ gói"
                 status_color = "#34D399" if rule.get("recent_match") else "#FBBF24"
+            if rule.get("display_stale"):
+                status = "Chưa xác minh"
+                status_color = "#8E8BA7"
             remaining = f"{int(rule.get('remaining_seconds', 0))}s" if is_active else "—"
             values = (
                 str(rule.get("id", ""))[:8], str(rule.get("source_ip", "—")),
@@ -919,7 +939,7 @@ class MitigationPage(QScrollArea):
                     row_index, column,
                     make_text_cell(value, color=color, align_center=column != 1),
                 )
-            if is_active:
+            if is_active and not rule.get("display_stale"):
                 delete = QPushButton("Gỡ")
                 delete.setObjectName("smallMonitorButton")
                 delete.setToolTip("Gỡ rule khỏi Open vSwitch")
@@ -970,3 +990,5 @@ class MitigationPage(QScrollArea):
     def _service_error(self, message: str) -> None:
         self._set_mode_display(False, False)
         self.subtitle.setText(f"Quản lý chính sách bảo vệ mạng  •  Lỗi kết nối: {message}")
+        if self._all_rules:
+            self.rule_count.setText("Danh sách rule từ lần kết nối gần nhất · chưa xác minh trạng thái hiện tại")

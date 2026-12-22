@@ -16,6 +16,26 @@ class LiveDetectionTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QCoreApplication.instance() or QCoreApplication([])
 
+    def test_syn_only_flow_counts_header_bytes_for_live_rate(self) -> None:
+        from app.services.live_detection import LiveDetectionService
+
+        service = LiveDetectionService()
+        service._client.detect = Mock(return_value={
+            "model_version": "test", "predictions": [{
+                "label": "BENIGN", "attack_score": 0.1, "risk_level": "LOW",
+            }],
+        })
+        flow = {
+            "source": "mininet-packet-capture", "session_id": "syn-test",
+            "flow_id": "one-syn", "source_ip": "10.0.0.1",
+            "destination_ip": "10.0.0.3", "protocol": "TCP", "packets": 1,
+            "features": {"Flow Duration": 0, "Fwd Packets Length Total": 0,
+                         "Fwd Header Length": 40},
+        }
+        service.ingest(flow)
+        self.assertGreater(service.traffic_history()[-1]["bytes_per_second"], 0)
+        self.assertEqual(service._wire_bytes({**flow, "wire_bytes": 40}), 40)
+
     def test_ingest_and_snapshot(self) -> None:
         server = WebServerController()
         server.live_service._client.detect = Mock(return_value={

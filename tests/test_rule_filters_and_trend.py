@@ -3,7 +3,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from app.ui.pages.mitigation import MitigationPage
 from app.ui.pages.prediction import _trend_direction
@@ -34,6 +34,24 @@ class RuleFilterTest(unittest.TestCase):
         page = MitigationPage()
         page._update_traffic_visuals({"topology": None})
         self.assertEqual(page.efficiency_donut.segments, [(100.0, "#10B981")])
+
+    def test_transient_ovs_loss_keeps_last_rules_as_unverified(self) -> None:
+        page = MitigationPage()
+        rule = {"id": "A1", "action": "block_ip", "status": "active",
+                "source_ip": "10.0.0.1", "remaining_seconds": 30}
+        page._snapshot_changed({"health": {"status": "ok", "ovs_connected": True,
+                                           "enabled": True}, "rules": [rule], "audit": []})
+        self.assertEqual(page.rule_table.rowCount(), 1)
+        page._snapshot_changed({"health": {"status": "ok", "ovs_connected": False,
+                                           "enabled": True}, "rules": [], "audit": [],
+                                "_connection_stable": True})
+        self.assertEqual(page.rule_table.rowCount(), 1)
+        self.assertIn("ĐANG XÁC MINH", page.ips_toggle.text())
+        self.assertTrue(any("Chưa xác minh" in label.text()
+                            for label in page.rule_table.cellWidget(0, 8).findChildren(QLabel)))
+        page._snapshot_changed({"health": {"status": "ok", "ovs_connected": True,
+                                           "enabled": True}, "rules": [], "audit": []})
+        self.assertEqual(page.rule_table.rowCount(), 0)
 
 
 class TrendDirectionTest(unittest.TestCase):

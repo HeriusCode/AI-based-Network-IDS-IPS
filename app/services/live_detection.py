@@ -21,6 +21,25 @@ class LiveDetectionService(QObject):
     HEARTBEAT_INTERVAL_MS = 1_000
     RATE_SAMPLE_TTL_SECONDS = 3.0
 
+    @staticmethod
+    def _wire_bytes(flow: dict[str, Any]) -> float:
+        """Count IP bytes for traffic telemetry; CIC payload lengths stay unchanged."""
+        if flow.get("wire_bytes") is not None:
+            return max(0.0, float(flow["wire_bytes"]))
+        features = flow["features"]
+        payload = float(features.get("Fwd Packets Length Total", 0) or 0) + float(
+            features.get("Bwd Packets Length Total", 0) or 0
+        )
+        headers = float(features.get("Fwd Header Length", 0) or 0) + float(
+            features.get("Bwd Header Length", 0) or 0
+        )
+        if headers <= 0:
+            minimum_header = {"TCP": 40, "UDP": 28, "ICMP": 28}.get(
+                str(flow.get("protocol", "")).upper(), 20
+            )
+            headers = max(0, int(flow.get("packets", 0))) * minimum_header
+        return max(0.0, payload + headers)
+
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._lock = threading.Lock()
@@ -109,11 +128,7 @@ class LiveDetectionService(QObject):
             }
             key = f"{result['session_id']}:{result['flow_id']}"
             packet_count = max(0, int(flow.get("packets", 0)))
-            byte_count = max(
-                0.0,
-                float(features.get("Fwd Packets Length Total", 0) or 0)
-                + float(features.get("Bwd Packets Length Total", 0) or 0),
-            )
+            byte_count = self._wire_bytes(flow)
             with self._lock:
                 previous = self._flow_counters.get(key)
                 if previous is None:

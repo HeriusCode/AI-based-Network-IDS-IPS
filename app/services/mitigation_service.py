@@ -24,26 +24,41 @@ class MitigationService(QObject):
         self.client = IpsClient()
         self.enabled = False
         self.connected = False
+        self._last_connected_at = 0.0
+        self._refresh_failures = 0
         self._operation_lock = threading.Lock()
         self._events: dict[tuple[str, str], deque[tuple[float, int]]] = defaultdict(lambda: deque(maxlen=30))
         self._last_action: dict[tuple[str, str], float] = {}
 
     def _background(self, operation: Callable[[], Any], *, refresh: bool = False,
-                    success_message: str = "") -> None:
+                    success_message: str = "", skip_if_busy: bool = False) -> None:
         def run() -> None:
-            self._operation_lock.acquire()
+            if not self._operation_lock.acquire(blocking=not skip_if_busy):
+                return
             try:
                 operation()
                 if refresh:
                     snapshot = self.client.snapshot()
-                    self.connected = True
-                    self.enabled = bool(snapshot.get("health", {}).get("enabled"))
+                    health = snapshot.get("health", {})
+                    confirmed = health.get("status") == "ok" and bool(health.get("ovs_connected"))
+                    if confirmed:
+                        self._last_connected_at = time.monotonic()
+                    self.connected = confirmed or time.monotonic() - self._last_connected_at < 6.0
+                    self.enabled = bool(health.get("enabled"))
+                    self._refresh_failures = 0
+                    snapshot["_connection_confirmed"] = confirmed
+                    snapshot["_connection_stable"] = self.connected
                     self.snapshot_changed.emit(snapshot)
                 if success_message:
                     self.action_completed.emit(True, success_message)
             except Exception as exc:
-                self.connected = False
-                self.error.emit(str(exc))
+                if refresh:
+                    self._refresh_failures += 1
+                    if self._refresh_failures >= 3:
+                        self.connected = False
+                        self.error.emit(str(exc))
+                else:
+                    self.error.emit(str(exc))
                 if success_message:
                     self.action_completed.emit(False, str(exc))
             finally:
@@ -52,7 +67,7 @@ class MitigationService(QObject):
         threading.Thread(target=run, name="ips-service", daemon=True).start()
 
     def refresh_async(self) -> None:
-        self._background(lambda: None, refresh=True)
+        self._background(lambda: None, refresh=True, skip_if_busy=True)
 
     def refresh_topology_async(self) -> None:
         """Fetch Mininet/OVS topology without queuing behind another active IPS operation."""
@@ -61,10 +76,8 @@ class MitigationService(QObject):
                 return
             try:
                 topology = self.client.topology()
-                self.connected = True
                 self.topology_changed.emit(topology)
             except Exception as exc:
-                self.connected = False
                 self.topology_error.emit(str(exc))
             finally:
                 self._operation_lock.release()

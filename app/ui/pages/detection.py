@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import QThreadPool, Qt
+from PySide6.QtCore import QThreadPool, Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QComboBox,
@@ -165,7 +165,7 @@ class DetectionPage(QScrollArea):
 
         trend_panel = Panel(
             "Xu hướng phát hiện bất thường theo thời gian",
-            "Biến động lưu lượng bình thường và các điểm xâm nhập bất thường theo mốc giờ",
+            "Số flow Mininet được AI phân loại trong cửa sổ 5 giây, cập nhật mỗi giây",
             trend_extra,
         )
         normal = [0.0] * 32
@@ -175,6 +175,7 @@ class DetectionPage(QScrollArea):
             1,
             ["00:00", "04:00", "08:00", "12:00", "16:00", "20:00", "24:00"],
         )
+        self.trend_chart.fill_series = False
         self.trend_chart.setFixedHeight(300)
         trend_panel.box.addWidget(self.trend_chart, 1)
         middle.addWidget(trend_panel, 0, 0)
@@ -241,6 +242,10 @@ class DetectionPage(QScrollArea):
                 self.live_service.heartbeat.connect(self._live_changed)
             if self.live_service.snapshot():
                 self._live_changed({})
+            self._trend_timer = QTimer(self)
+            self._trend_timer.setInterval(1_000)
+            self._trend_timer.timeout.connect(lambda: self._live_changed({"trend_tick": True}))
+            self._trend_timer.start()
         if self.mitigation_service is not None:
             self.mitigation_service.action_completed.connect(self._mitigation_completed)
 
@@ -832,7 +837,9 @@ class DetectionPage(QScrollArea):
     def _live_changed(self, _flow: dict) -> None:
         if self.live_service is None:
             return
-        if self._view_mode in {"csv", "csv_loading"} and bool(_flow.get("idle")):
+        if self._view_mode in {"csv", "csv_loading"} and (
+            bool(_flow.get("idle")) or bool(_flow.get("trend_tick"))
+        ):
             return
         if self._view_mode == "csv_loading":
             return
@@ -888,7 +895,8 @@ class DetectionPage(QScrollArea):
         )
         for card, (value, change, spark) in zip(self.metric_cards, values):
             card.set_data(value, change, float(spark))
-        self._live_trend.append([benign, attack])
+        if _flow.get("trend_tick"):
+            self._live_trend.append([benign, attack])
         points = [[0, 0]] * (32 - len(self._live_trend)) + list(self._live_trend)
         self.trend_chart.series[0][0][:] = [item[0] for item in points]
         self.trend_chart.series[1][0][:] = [item[1] for item in points]
@@ -906,6 +914,8 @@ class DetectionPage(QScrollArea):
         model = self._live_model_version
         self.result_count.setText(
             f"Live Mininet: {total:,} flow đang hoạt động · model {model} · cửa sổ 5 giây"
+            if total else
+            "Không có flow Mininet trong cửa sổ 5 giây · đang chờ lưu lượng"
         )
         self.ai_badge.setText(
             "●  AI ONLINE · FLOW LIVE TỪ MININET"
@@ -945,7 +955,10 @@ class DetectionPage(QScrollArea):
             row = self.attack_rows[name]
             row.value_label.setText(f"{percent:.1f}%")
             row.progress_bar.setValue(round(percent))
-        self.attack_donut.set_data(segments, str(total), "phát hiện")
+        if total <= 0 and not counts:
+            self.attack_donut.set_data([(100.0, "#10B981")], "100%", "an toàn")
+        else:
+            self.attack_donut.set_data(segments, str(total), "phát hiện")
         self.attack_badge.setText(f"{visible_types} loại")
 
     def update_detail(self, row: int) -> None:

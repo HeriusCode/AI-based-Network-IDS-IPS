@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
@@ -28,6 +29,7 @@ from app.ui.icons import icon
 from app.ui.pages.dashboard import DonutChart, make_badge_cell, make_text_cell, protocol_bar_row
 from app.ui.pages.monitoring import MetricCard, MonitorMetric, Panel, legend_chip
 from app.services.mitigation_service import MitigationService
+from app.services.network_metrics import NetworkMetricsCollector
 
 
 # Backward compatible alias
@@ -52,6 +54,20 @@ def _mitigation_packet_totals(rules: list[dict]) -> tuple[int, int]:
     return blocked, limited
 
 
+def _host_traffic(topology: object) -> tuple[float, float, int] | None:
+    """Return aggregate host TX/RX Mbps and TX bytes from live Mininet interfaces."""
+    if not isinstance(topology, dict):
+        return None
+    hosts = [node for node in topology.get("nodes", [])
+             if isinstance(node, dict) and node.get("type") == "host" and node.get("status") == "online"]
+    if not hosts:
+        return None
+    tx_mbps = sum(max(0.0, float(node.get("tx_bps") or 0)) for node in hosts) / 1_000_000
+    rx_mbps = sum(max(0.0, float(node.get("rx_bps") or 0)) for node in hosts) / 1_000_000
+    tx_bytes = sum(max(0, int(node.get("tx_bytes") or 0)) for node in hosts)
+    return tx_mbps, rx_mbps, tx_bytes
+
+
 class MitigationChart(QWidget):
     """Dual-curve comparison illustrating network traffic before vs after IPS mitigation enforcement."""
 
@@ -72,13 +88,15 @@ class MitigationChart(QWidget):
         if chart.width() <= 10 or chart.height() <= 10:
             return
 
-        # 1. Background grid lines & Y labels (0 - 300 Mbps)
+        # 1. Scale to the observed lab traffic, including very small streams.
         painter.setFont(QFont("Segoe UI", 8))
-        max_y = 300.0
+        observed = max([*self.before, *self.after], default=0.0)
+        max_y = max(0.001, observed * 1.2)
+        decimals = 3 if max_y < 0.1 else 2 if max_y < 1 else 1
         y_steps = 6
         for step in range(y_steps + 1):
             y = chart.bottom() - chart.height() * (step / y_steps)
-            val = int(step * (max_y / y_steps))
+            val = step * (max_y / y_steps)
 
             painter.setPen(QPen(QColor("#24204A"), 1, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(chart.left(), y), QPointF(chart.right(), y))
@@ -87,12 +105,12 @@ class MitigationChart(QWidget):
             painter.drawText(
                 QRectF(0, y - 8, 38, 16),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{val}",
+                f"{val:.{decimals}f}",
             )
 
         # 2. X-axis time marks
         now = datetime.now()
-        labels = [(now - timedelta(minutes=5 * (5 - index))).strftime("%H:%M") for index in range(6)]
+        labels = [(now - timedelta(seconds=10 * (5 - index))).strftime("%H:%M:%S") for index in range(6)]
         for index, label in enumerate(labels):
             x = chart.left() + chart.width() * index / (len(labels) - 1)
             painter.setPen(QPen(QColor("#1E1B3E"), 1, Qt.PenStyle.SolidLine))
@@ -114,22 +132,8 @@ class MitigationChart(QWidget):
         if not self.has_enforcement:
             return
 
-        # 5. Enforcement divider line at 58%.
-        apply_x = chart.left() + chart.width() * 0.58
-        painter.setPen(QPen(QColor("#8B5CF6"), 1.2, Qt.PenStyle.DashLine))
-        painter.drawLine(QPointF(apply_x, chart.top()), QPointF(apply_x, chart.bottom()))
-
-        pill_w, pill_h = 100, 20
-        pill_rect = QRectF(apply_x - pill_w / 2, chart.top() + 4, pill_w, pill_h)
-        painter.setBrush(QColor("#1E1B40"))
-        painter.setPen(QPen(QColor("#8B5CF6"), 1))
-        painter.drawRoundedRect(pill_rect, 5, 5)
-        painter.setFont(QFont("Segoe UI", 7.5, QFont.Weight.Bold))
-        painter.setPen(QColor("#C4B5FD"))
-        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, "● Kích hoạt rule")
-
     @staticmethod
-    def _draw_curve(painter: QPainter, chart: QRectF, values: list[int], max_y: float, color: QColor, fill: bool = False, fill_alpha: int = 75) -> None:
+    def _draw_curve(painter: QPainter, chart: QRectF, values: list[float], max_y: float, color: QColor, fill: bool = False, fill_alpha: int = 75) -> None:
         points = [
             QPointF(
                 chart.left() + chart.width() * i / (len(values) - 1),
@@ -219,6 +223,16 @@ class MitigationPage(QScrollArea):
         super().__init__(parent)
         self.mitigation_service = mitigation_service
         self._rules: list[dict] = []
+        self._all_rules: list[dict] = []
+        self._last_rule_packets: dict[str, int] = {}
+        self._rule_last_match: dict[str, float] = {}
+        self._os_collector = NetworkMetricsCollector()
+        self._last_rule_bytes: dict[str, int] = {}
+        self._traffic_baseline_ready = False
+        self._last_host_tx_bytes: int | None = None
+        self._observed_bytes = 0
+        self._blocked_bytes = 0
+        self._limited_bytes = 0
         self.setObjectName("mitigationScroll")
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -319,13 +333,12 @@ class MitigationPage(QScrollArea):
         chart_extra_lay = QHBoxLayout(chart_extra)
         chart_extra_lay.setContentsMargins(0, 0, 0, 0)
         chart_extra_lay.setSpacing(8)
-        chart_extra_lay.addWidget(legend_chip("#FF5B79", "Trước giảm thiểu"))
-        chart_extra_lay.addWidget(legend_chip("#3B82F6", "Sau giảm thiểu"))
-        chart_extra_lay.addWidget(legend_chip("#8B5CF6", "Áp dụng Rule"))
+        chart_extra_lay.addWidget(legend_chip("#FF5B79", "Host TX"))
+        chart_extra_lay.addWidget(legend_chip("#3B82F6", "Host RX"))
 
         traffic_panel = Panel(
             "Lưu lượng mạng trước & sau khi áp dụng chính sách",
-            "Mức độ suy giảm lưu lượng độc hại ngay sau khi kích hoạt các bộ lọc IPS",
+            "TX từ các host và RX tại các host (Mbps) đo trên VM; chênh lệch không chỉ do IPS",
             chart_extra,
         )
         self.mitigation_chart = MitigationChart()
@@ -338,10 +351,10 @@ class MitigationPage(QScrollArea):
             "color: #10B981; background: rgba(16, 185, 129, 0.15); "
             "border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 6px; padding: 2px 7px; font-size: 11px; font-weight: 700;"
         )
-        eff_panel = Panel("Hiệu quả giảm thiểu", "Tỷ trọng lưu lượng bất thường đã được xử lý", self.donut_badge)
+        eff_panel = Panel("Hiệu quả giảm thiểu", "Tỷ trọng byte khớp rule so với TX host; rate limit không có nghĩa tất cả bị drop", self.donut_badge)
         eff_body = QHBoxLayout()
         eff_body.setSpacing(12)
-        self.efficiency_donut = DonutChart([], "Hiệu quả", "—", "chưa có dữ liệu")
+        self.efficiency_donut = DonutChart([], "Qua IPS", "—", "chưa có dữ liệu")
         eff_body.addWidget(self.efficiency_donut, 4)
 
         eff_legend = QVBoxLayout()
@@ -350,8 +363,8 @@ class MitigationPage(QScrollArea):
         self.efficiency_rows: list[QWidget] = []
         for color, label in [
             ("#FF5B79", "Lưu lượng bị chặn"),
-            ("#FBBF24", "Lưu lượng bị giới hạn"),
-            ("#10B981", "Lưu lượng an toàn"),
+            ("#FBBF24", "Qua rule giới hạn"),
+            ("#10B981", "Lưu lượng khác"),
         ]:
             row = protocol_bar_row(color, label, "0.0%", 0.0)
             for text_label in row.findChildren(QLabel):
@@ -406,31 +419,42 @@ class MitigationPage(QScrollArea):
         toolbar.setContentsMargins(0, 0, 0, 4)
         toolbar.setSpacing(8)
 
-        search = QLineEdit()
-        search.setObjectName("ruleSearch")
-        search.setPlaceholderText("Tìm kiếm IP, rule, cổng...")
-        search.addAction(icon("search", "#8299B7", 13), QLineEdit.ActionPosition.LeadingPosition)
-        toolbar.addWidget(search, 1)
+        self.rule_search = QLineEdit()
+        self.rule_search.setObjectName("ruleSearch")
+        self.rule_search.setPlaceholderText("Tìm kiếm IP, rule, cổng...")
+        self.rule_search.addAction(icon("search", "#8299B7", 13), QLineEdit.ActionPosition.LeadingPosition)
+        self.rule_search.textChanged.connect(self._reapply_rule_filters)
+        toolbar.addWidget(self.rule_search, 1)
 
-        for value in ("Tất cả hành động", "Chặn", "Giới hạn"):
-            combo = QComboBox()
-            combo.setObjectName("ruleCombo")
-            combo.addItem(value)
-            toolbar.addWidget(combo)
+        self.action_filter = QComboBox()
+        self.action_filter.setObjectName("ruleCombo")
+        for text, data in (("Tất cả hành động", "all"), ("Chặn", "block"), ("Giới hạn", "rate_limit"), ("Cảnh báo", "alert")):
+            self.action_filter.addItem(text, data)
+        self.action_filter.currentIndexChanged.connect(self._reapply_rule_filters)
+        toolbar.addWidget(self.action_filter)
 
-        for value in ("Tất cả trạng thái", "Đang hoạt động", "Không hoạt động"):
-            combo = QComboBox()
-            combo.setObjectName("ruleCombo")
-            combo.addItem(value)
-            toolbar.addWidget(combo)
+        self.status_filter = QComboBox()
+        self.status_filter.setObjectName("ruleCombo")
+        for text, data in (("Tất cả trạng thái", "all"), ("Đang hoạt động", "active"), ("Không hoạt động", "inactive")):
+            self.status_filter.addItem(text, data)
+        self.status_filter.currentIndexChanged.connect(self._reapply_rule_filters)
+        toolbar.addWidget(self.status_filter)
 
         refresh = QPushButton("  Làm mới")
         refresh.setObjectName("smallMonitorButton")
         refresh.setIcon(icon("refresh", "#FFFFFF", 13))
-        refresh.setToolTip("Xóa rule đã hết hạn và nhật ký cũ; giữ nguyên rule đang hoạt động")
+        refresh.setToolTip("Tải lại danh sách từ OS-Ken (không xóa dữ liệu)")
         if self.mitigation_service is not None:
-            refresh.clicked.connect(self.mitigation_service.clear_history_async)
+            refresh.clicked.connect(self.mitigation_service.refresh_async)
         toolbar.addWidget(refresh)
+
+        cleanup = QPushButton("  Dọn hết hạn")
+        cleanup.setObjectName("smallMonitorButton")
+        cleanup.setIcon(icon("trash", "#FFFFFF", 13))
+        cleanup.setToolTip("Xóa rule đã hết hạn/đã gỡ và nhật ký cũ; giữ nguyên rule đang hoạt động")
+        if self.mitigation_service is not None:
+            cleanup.clicked.connect(self.mitigation_service.clear_history_async)
+        toolbar.addWidget(cleanup)
         panel.box.addLayout(toolbar)
 
         headers = ["ID", "Nguồn IP", "Đích IP", "Giao thức", "Cổng", "Hành động", "Ưu tiên", "Thời gian còn lại", "Trạng thái", "Tác vụ"]
@@ -716,6 +740,7 @@ class MitigationPage(QScrollArea):
             if connected else "Quản lý chính sách bảo vệ mạng  •  Chưa có OVS kết nối OS-Ken"
         )
         rules = list(snapshot.get("rules", []))
+        self._update_rule_activity(rules)
         audit = list(snapshot.get("audit", []))
         self._render_rules(rules)
         self._render_audit(audit)
@@ -739,37 +764,174 @@ class MitigationPage(QScrollArea):
         for card, (value, label, spark) in zip(self.metric_cards, values):
             card.set_data(value, label, float(spark))
         self.mitigation_chart.has_enforcement = bool(active)
+        self._update_traffic_visuals(snapshot)
         self.mitigation_chart.update()
 
-    def _render_rules(self, rules: list[dict]) -> None:
+    def _update_rule_activity(self, rules: list[dict]) -> None:
+        now = time.monotonic()
+        current: dict[str, int] = {}
+        for rule in rules:
+            if not isinstance(rule, dict) or not rule.get("id"):
+                continue
+            key = str(rule["id"])
+            packets = max(0, int(rule.get("packet_count") or 0))
+            if packets > self._last_rule_packets.get(key, packets):
+                self._rule_last_match[key] = now
+            current[key] = packets
+            if rule.get("status") == "active":
+                rule["recent_match"] = now - self._rule_last_match.get(key, -1e9) <= 5
+        self._last_rule_packets = current
+        self._rule_last_match = {key: stamp for key, stamp in self._rule_last_match.items() if key in current}
+
+    def _show_safe_donut(self, badge: str) -> None:
+        self.efficiency_donut.set_data([(100.0, "#10B981")], "100%", "an toàn")
+        for row, percent in zip(self.efficiency_rows, (0.0, 0.0, 100.0)):
+            row.value_label.setText(f"{percent:.1f}%")
+            row.progress_bar.setValue(round(percent))
+        self.donut_badge.setText(badge)
+
+    def _update_traffic_visuals(self, snapshot: dict) -> None:
+        traffic = _host_traffic(snapshot.get("topology"))
+        vm_active = traffic is not None and (traffic[0] + traffic[1]) > 0
+        if not vm_active:
+            # Mininet is idle/unreachable: show real background traffic of this machine.
+            os_snapshot = self._os_collector.sample()
+            if os_snapshot.available:
+                self.mitigation_chart.before = [*self.mitigation_chart.before[1:], os_snapshot.outgoing_mbps]
+                self.mitigation_chart.after = [*self.mitigation_chart.after[1:], os_snapshot.incoming_mbps]
+            else:
+                self.mitigation_chart.before = [*self.mitigation_chart.before[1:], 0.0]
+                self.mitigation_chart.after = [*self.mitigation_chart.after[1:], 0.0]
+        if traffic is None:
+            self._show_safe_donut("Máy local (chờ VM)")
+            return
+        tx_mbps, rx_mbps, tx_bytes = traffic
+        if vm_active:
+            self.mitigation_chart.before = [*self.mitigation_chart.before[1:], tx_mbps]
+            self.mitigation_chart.after = [*self.mitigation_chart.after[1:], rx_mbps]
+
+        if not self._traffic_baseline_ready:
+            self._last_host_tx_bytes = tx_bytes
+            self._last_rule_bytes = {
+                str(rule["id"]): max(0, int(rule.get("byte_count") or 0))
+                for rule in snapshot.get("rules", [])
+                if isinstance(rule, dict) and rule.get("id")
+            }
+            self._traffic_baseline_ready = True
+            self.donut_badge.setText("Đang lấy mốc đầu")
+            return
+
+        if self._last_host_tx_bytes is not None:
+            self._observed_bytes += max(0, tx_bytes - self._last_host_tx_bytes)
+        self._last_host_tx_bytes = tx_bytes
+        current_rule_bytes = {}
+        for rule in snapshot.get("rules", []):
+            if not isinstance(rule, dict) or not rule.get("id"):
+                continue
+            rule_id = str(rule["id"])
+            count = max(0, int(rule.get("byte_count") or 0))
+            previous = self._last_rule_bytes.get(rule_id, 0)
+            delta = max(0, count - previous)
+            if rule.get("action") in {"block_ip", "block_flow"}:
+                self._blocked_bytes += delta
+            elif rule.get("action") == "rate_limit":
+                self._limited_bytes += delta
+            current_rule_bytes[rule_id] = count
+        self._last_rule_bytes = current_rule_bytes
+        total = max(self._observed_bytes, self._blocked_bytes + self._limited_bytes)
+        if total <= 0:
+            self._show_safe_donut("Không có lưu lượng bị xử lý")
+            return
+        other = max(0, total - self._blocked_bytes - self._limited_bytes)
+        amounts = (self._blocked_bytes, self._limited_bytes, other)
+        percentages = [100 * amount / total for amount in amounts]
+        self.efficiency_donut.set_data(
+            list(zip(percentages, ("#FF5B79", "#FBBF24", "#10B981"))),
+            f"{percentages[0] + percentages[1]:.1f}%", "byte khớp rule",
+        )
+        for row, percent in zip(self.efficiency_rows, percentages):
+            row.value_label.setText(f"{percent:.1f}%")
+            row.progress_bar.setValue(round(percent))
+        self.donut_badge.setText("Đang đo từ VM")
+
+    STATUS_NAMES = {
+        "active": ("Đang hoạt động", "#34D399"),
+        "expired": ("Đã hết hạn", "#8E8BA7"),
+        "removed": ("Đã gỡ", "#8E8BA7"),
+        "alerted": ("Chỉ cảnh báo", "#38BDF8"),
+    }
+
+    def _reapply_rule_filters(self, *_args) -> None:
+        self._render_rules(getattr(self, "_all_rules", []))
+
+    def _rule_matches(self, rule: dict) -> bool:
+        action = str(rule.get("action"))
+        wanted = self.action_filter.currentData()
+        if wanted == "block" and action not in {"block_ip", "block_flow"}:
+            return False
+        if wanted in {"rate_limit", "alert"} and action != wanted:
+            return False
+        status = str(rule.get("status"))
+        state = self.status_filter.currentData()
+        if state == "active" and status != "active":
+            return False
+        if state == "inactive" and status == "active":
+            return False
+        text = self.rule_search.text().strip().lower()
+        if text:
+            haystack = " ".join(str(rule.get(key) or "") for key in (
+                "id", "source_ip", "destination_ip", "destination_port", "protocol", "action", "reason"))
+            if text not in haystack.lower():
+                return False
+        return True
+
+    def _render_rules(self, all_rules: list[dict]) -> None:
+        self._all_rules = all_rules
+        rules = sorted(
+            (rule for rule in all_rules if self._rule_matches(rule)),
+            key=lambda rule: rule.get("status") != "active",
+        )
         self._rules = rules
         self.rule_table.clearContents()
         self.rule_table.setRowCount(len(rules))
-        action_names = {"block_ip": "Chặn IP", "block_flow": "Chặn Flow", "rate_limit": "Rate Limit"}
+        action_names = {"block_ip": "Chặn IP", "block_flow": "Chặn Flow", "rate_limit": "Rate Limit", "alert": "Cảnh báo"}
         for row_index, rule in enumerate(rules):
             self.rule_table.setRowHeight(row_index, 36)
             protocol = str(rule.get("protocol") or "any").upper()
             action = action_names.get(str(rule.get("action")), str(rule.get("action")))
-            status = "Đang hoạt động" if rule.get("status") == "active" else str(rule.get("status", "—"))
+            is_active = rule.get("status") == "active"
+            status, status_color = self.STATUS_NAMES.get(str(rule.get("status")), (str(rule.get("status", "—")), "#CBD5E1"))
+            if is_active:
+                status = "Đang khớp gói" if rule.get("recent_match") else "Chờ gói"
+                status_color = "#34D399" if rule.get("recent_match") else "#FBBF24"
+            remaining = f"{int(rule.get('remaining_seconds', 0))}s" if is_active else "—"
             values = (
                 str(rule.get("id", ""))[:8], str(rule.get("source_ip", "—")),
                 str(rule.get("destination_ip") or "any"), protocol,
                 str(rule.get("destination_port") or "any"), action,
-                str(rule.get("priority") or "—"), f"{int(rule.get('remaining_seconds', 0))}s", status,
+                str(rule.get("priority") or "—"), remaining, status,
             )
             for column, value in enumerate(values):
+                color = status_color if column == 8 else "#FFFFFF" if column in {1, 5} else "#CBD5E1"
+                if not is_active and column != 8:
+                    color = "#8E8BA7"
                 self.rule_table.setCellWidget(
                     row_index, column,
-                    make_text_cell(value, color="#FFFFFF" if column in {1, 5} else "#CBD5E1", align_center=column != 1),
+                    make_text_cell(value, color=color, align_center=column != 1),
                 )
-            delete = QPushButton("Gỡ")
-            delete.setObjectName("smallMonitorButton")
-            delete.setToolTip("Gỡ rule khỏi Open vSwitch")
-            delete.clicked.connect(lambda _checked=False, rule_id=str(rule.get("id")): self._delete_rule(rule_id))
-            self.rule_table.setCellWidget(row_index, 9, delete)
-        active = sum(rule.get("status") == "active" for rule in rules)
+            if is_active:
+                delete = QPushButton("Gỡ")
+                delete.setObjectName("smallMonitorButton")
+                delete.setToolTip("Gỡ rule khỏi Open vSwitch")
+                delete.clicked.connect(lambda _checked=False, rule_id=str(rule.get("id")): self._delete_rule(rule_id))
+                self.rule_table.setCellWidget(row_index, 9, delete)
+            else:
+                self.rule_table.setCellWidget(row_index, 9, make_text_cell("—", color="#8E8BA7", align_center=True))
+        active = sum(rule.get("status") == "active" for rule in all_rules)
         self.rules_badge.setText(f"{active} active")
-        self.rule_count.setText(f"{len(rules)} chính sách từ OS-Ken · {active} đang thực thi")
+        self.rule_count.setText(
+            f"Hiển thị {len(rules)}/{len(all_rules)} chính sách từ OS-Ken · {active} đang thực thi"
+        )
 
     def _render_audit(self, events: list[dict]) -> None:
         while self.history_layout.count():

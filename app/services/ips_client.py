@@ -141,7 +141,13 @@ class IpsClient:
         health = self._request("GET", "/api/ips/health")
         rules = self._request("GET", "/api/ips/rules")
         audit = self._request("GET", "/api/ips/audit")
-        return {"health": health, "rules": rules.get("rules", []), "audit": audit.get("events", [])}
+        result = {"health": health, "rules": rules.get("rules", []), "audit": audit.get("events", [])}
+        try:
+            result["topology"] = self._request("GET", "/api/topology", timeout=6)
+        except IpsClientError:
+            # IPS control remains available if host telemetry cannot be read.
+            result["topology"] = None
+        return result
 
     def set_enabled(self, enabled: bool) -> dict:
         self.connect()

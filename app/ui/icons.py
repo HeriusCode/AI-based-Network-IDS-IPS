@@ -37,6 +37,7 @@ PATHS = {
     "database": '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
     "arrow_up": '<path d="M12 20V5M6 11l6-6 6 6"/>',
     "arrow_down": '<path d="M12 4v15M6 13l6 6 6-6"/>',
+    "arrow_right": '<path d="M5 12h14M13 6l6 6-6 6"/>',
     "refresh": '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 8a7 7 0 0 1 11.7-1L20 12M4 12l2.2 5a7 7 0 0 0 11.7-1"/>',
     "pause": '<path d="M8 5v14M16 5v14"/>',
     "download": '<path d="M12 3v12M7 10l5 5 5-5M5 20h14"/>',

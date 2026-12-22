@@ -124,6 +124,7 @@ class Chart(QWidget):
         self.series = series
         self.maximum = maximum
         self.labels = labels
+        self.fill_series = True
         self.setMinimumHeight(280)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -163,8 +164,10 @@ class Chart(QWidget):
             painter.setPen(QColor("#8E8BA7"))
             painter.drawText(QRectF(x - 28, chart.bottom() + 6, 56, 18), Qt.AlignmentFlag.AlignCenter, label)
 
-        # Draw series wave paths with smooth gradients
+        # Fill only the total series; keep incoming and outgoing as clear lines.
         for index, (values, color_hex) in enumerate(reversed(self.series)):
+            if len(values) < 2:
+                continue
             color = QColor(color_hex)
             points = [
                 QPointF(
@@ -177,7 +180,7 @@ class Chart(QWidget):
             for point in points[1:]:
                 path.lineTo(point)
 
-            if index == len(self.series) - 1:
+            if self.fill_series and index == len(self.series) - 1:
                 area = QPainterPath(path)
                 area.lineTo(chart.right(), chart.bottom())
                 area.lineTo(chart.left(), chart.bottom())

@@ -324,11 +324,30 @@ def _parse_timestamp(value: object) -> datetime:
 
 
 def _nice_axis_max(value: float) -> float:
-    value = max(0.0001, float(value) * 1.15)
+    if float(value) <= 1e-6:
+        return 1.0
+    value = max(0.001, float(value) * 1.15)
     power = 10 ** math.floor(math.log10(value))
     normalized = value / power
     step = 1.0 if normalized <= 1 else 2.0 if normalized <= 2 else 5.0 if normalized <= 5 else 10.0
     return step * power
+
+
+def _trend_direction(current: float, predicted: float, abs_tol: float = 0.0005) -> tuple[str, str, str]:
+    """Return (icon_name, accent_color, delta_text) comparing forecast to current live rate."""
+    curr = max(0.0, float(current))
+    pred = max(0.0, float(predicted))
+    tol = max(abs_tol, 0.03 * max(curr, pred))
+    diff = pred - curr
+    if diff > tol:
+        if curr <= abs_tol:
+            return "arrow_up", "#10B981", "↑ Tăng mới"
+        pct = min(999.9, diff * 100.0 / curr)
+        return "arrow_up", "#10B981", f"↑ +{pct:.1f}%"
+    if diff < -tol:
+        pct = max(-100.0, diff * 100.0 / max(curr, abs_tol))
+        return "arrow_down", "#38BDF8", f"↓ {pct:.1f}%"
+    return "arrow_right", "#94A3B8", "→ Ổn định"
 
 
 class AdaptiveForecastChart(QWidget):
@@ -392,8 +411,11 @@ class AdaptiveForecastChart(QWidget):
             end_time = divider_time + timedelta(seconds=3)
         history_span = max(1.0, (divider_time - start_time).total_seconds())
         forecast_span = max(1.0, (end_time - divider_time).total_seconds())
-        values = [value for _, value in actual] + [upper for _, _, _, upper in forecast]
-        max_y = _nice_axis_max(max(values, default=0.001))
+        # An extremely wide uncertainty interval must not flatten the observed
+        # and predicted lines against zero. Keep the band clipped to this axis.
+        signal_peak = max([value for _, value in actual] + [value for _, value, _, _ in forecast], default=0.0)
+        interval_peak = max((upper for _, _, _, upper in forecast), default=0.0)
+        max_y = _nice_axis_max(max(0.002, signal_peak * 1.25, min(interval_peak, max(0.01, signal_peak * 3))))
 
         painter.setFont(QFont("Segoe UI", 8))
         decimals = 3 if max_y < 0.1 else 2 if max_y < 1 else 1
@@ -431,6 +453,13 @@ class AdaptiveForecastChart(QWidget):
             painter.drawText(QRectF(x - 30, chart.bottom() + 6, 60, 16), Qt.AlignmentFlag.AlignCenter, moment.strftime("%H:%M:%S"))
 
         painter.fillRect(QRectF(divider_x, chart.top(), chart.right() - divider_x, chart.height()), QColor(108, 93, 211, 14))
+        if interval_peak > max_y:
+            painter.setPen(QColor("#A78BFA"))
+            painter.drawText(
+                QRectF(divider_x + 8, chart.top() + 24, chart.right() - divider_x - 16, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                "Biên sai số q95 vượt thang",
+            )
         painter.setPen(QPen(QColor("#8B5CF6"), 1.2, Qt.PenStyle.DashLine))
         painter.drawLine(QPointF(divider_x, chart.top()), QPointF(divider_x, chart.bottom()))
         pill = QRectF(divider_x - 47, chart.top() + 2, 94, 19)
@@ -443,6 +472,9 @@ class AdaptiveForecastChart(QWidget):
         visible_actual = [(moment, value) for moment, value in actual if moment >= start_time]
         if visible_actual:
             points = [QPointF(history_x_at(moment), y_at(value)) for moment, value in visible_actual]
+            # Zero is real data; lift its stroke so it does not
+            # disappear underneath the axis line.
+            points = [QPointF(pt.x(), min(pt.y(), chart.bottom() - 6)) for pt in points]
             path = QPainterPath(points[0])
             for point in points[1:]:
                 path.lineTo(point)
@@ -456,6 +488,13 @@ class AdaptiveForecastChart(QWidget):
             painter.fillPath(area, gradient)
             painter.setPen(QPen(QColor("#3B82F6"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawPath(path)
+            if all(value <= 1e-6 for _moment, value in visible_actual):
+                painter.setPen(QColor("#60A5FA"))
+                painter.drawText(
+                    QRectF(chart.left() + 8, chart.bottom() - 27, 150, 16),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    "Thực tế: 0 Mbps",
+                )
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(96, 165, 250, 190))
             for point in points[-8:]:
@@ -610,13 +649,14 @@ class PredictionSummary(QFrame):
         layout.addLayout(header)
 
         # 3 Rich Metric Rows
+        self.icon_labels: list[QLabel] = []
         self.value_labels: list[QLabel] = []
         self.delta_labels: list[QLabel] = []
         self.bars: list[QProgressBar] = []
         for icon_name, color, label_text, value, delta, pct in [
-            ("arrow_down", "#3B82F6", "Throughput tổng dự báo", "—", "Chưa có", 0),
-            ("arrow_up", "#10B981", "Packet rate dự báo", "—", "Chưa có", 0),
-            ("warning", "#8B5CF6", "Mức rủi ro p95/p99", "—", "Chưa có", 0),
+            ("arrow_right", "#3B82F6", "Throughput tổng dự báo", "—", "Chưa có", 0),
+            ("arrow_right", "#10B981", "Packet rate dự báo", "—", "Chưa có", 0),
+            ("warning", "#8B5CF6", "Nguy cơ quá tải p95/p99", "—", "Chưa có", 0),
         ]:
             card = QFrame()
             card.setStyleSheet("background: #201D42; border: 1px solid #2B2757; border-radius: 10px;")
@@ -630,6 +670,7 @@ class PredictionSummary(QFrame):
             ico_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             ico_lbl.setFixedSize(34, 34)
             ico_lbl.setStyleSheet(f"background: rgba(255, 255, 255, 0.05); border: 1px solid {color}40; border-radius: 8px;")
+            self.icon_labels.append(ico_lbl)
             card_lay.addWidget(ico_lbl)
 
             info = QVBoxLayout()
@@ -694,15 +735,38 @@ class PredictionSummary(QFrame):
         layout.addWidget(eval_box)
         layout.addStretch()
 
-    def update_forecast(self, payload: dict, mbps: float, packets_per_second: float, risk: str) -> None:
+    def _set_row_indicator(self, index: int, icon_name: str, color: str, delta_text: str) -> None:
+        self.icon_labels[index].setPixmap(icon(icon_name, color, 16).pixmap(16, 16))
+        self.icon_labels[index].setStyleSheet(
+            f"background: rgba(255, 255, 255, 0.05); border: 1px solid {color}45; border-radius: 8px;"
+        )
+        self.delta_labels[index].setText(delta_text)
+        self.delta_labels[index].setStyleSheet(f"color: {color}; font-size: 10.5px; font-weight: 700;")
+
+    def update_forecast(
+        self,
+        payload: dict,
+        mbps: float,
+        packets_per_second: float,
+        risk: str,
+        *,
+        current_mbps: float = 0.0,
+        current_pps: float = 0.0,
+    ) -> None:
         version = str(payload.get("model_version", "traffic-forecast"))
         horizon = int(payload.get("horizon", 0))
         self.badge.setText(f"● {version}")
         self.value_labels[0].setText(f"{mbps:.3f} Mbps")
         self.value_labels[1].setText(f"{packets_per_second:.1f} packet/s")
         self.value_labels[2].setText(risk)
-        for label in self.delta_labels:
-            label.setText(f"AI +{horizon}s")
+
+        tp_icon, tp_color, tp_delta = _trend_direction(current_mbps, mbps, 0.0005)
+        pps_icon, pps_color, pps_delta = _trend_direction(current_pps, packets_per_second, 0.25)
+        risk_color = {"LOW": "#10B981", "MEDIUM": "#FBBF24", "HIGH": "#FF5B79"}.get(risk, "#8B5CF6")
+        self._set_row_indicator(0, tp_icon, tp_color, f"{tp_delta} · +{horizon}s")
+        self._set_row_indicator(1, pps_icon, pps_color, f"{pps_delta} · +{horizon}s")
+        self._set_row_indicator(2, "warning", risk_color, f"AI +{horizon}s")
+
         thresholds = payload.get("risk_thresholds", {})
         bytes_p99 = float(thresholds.get("bytes_per_second", {}).get("p99", 0) or 0)
         pps_p99 = float(thresholds.get("packets_per_second", {}).get("p99", 0) or 0)
@@ -738,13 +802,15 @@ class PredictionPage(QScrollArea):
         self.collector = NetworkMetricsCollector()
         self._last_snapshot: NetworkSnapshot | None = None
         self.live_service = live_service
-        self.ai_client = AiClient(timeout=10.0)
+        self.ai_client = AiClient(timeout=20.0)
         self.thread_pool = QThreadPool.globalInstance()
         self._forecast_running = False
         self.forecast_horizon = 3
         self.refresh_interval_ms = 1_000
         self._last_history_timestamp = ""
         self._latest_idle = False
+        self._current_mbps = 0.0
+        self._current_pps = 0.0
         self._alert_rows: list[list[str]] = []
 
         content = QWidget()
@@ -792,7 +858,7 @@ class PredictionPage(QScrollArea):
         self.date_button.setIcon(icon("clock", "#AFC7E4", 13))
         self.date_button.setFixedHeight(34)
         horizon_menu = QMenu(self.date_button)
-        for seconds in (3, 5, 10):
+        for seconds in (3, 5, 10, 15, 30):
             action = horizon_menu.addAction(f"{seconds} giây tới")
             action.triggered.connect(lambda _checked=False, value=seconds: self._set_horizon(value))
         self.date_button.setMenu(horizon_menu)
@@ -838,7 +904,9 @@ class PredictionPage(QScrollArea):
         chart_extra_lay.setSpacing(8)
         chart_extra_lay.addWidget(legend_chip("#3B82F6", "Thực tế"))
         chart_extra_lay.addWidget(legend_chip("#FF5B79", "Dự đoán"))
-        chart_extra_lay.addWidget(legend_chip("#8B5CF6", "Sai số 95% thực nghiệm"))
+        interval_legend = legend_chip("#8B5CF6", "Biên q95 RF (test 1 bước)")
+        interval_legend.setToolTip("Phân vị 95% của sai số tuyệt đối Random Forest gốc trên tập test một bước; chưa hiệu chuẩn độ bao phủ cho dự báo đang hiển thị hoặc lưu lượng live.")
+        chart_extra_lay.addWidget(interval_legend)
 
         forecast_panel = Panel(
             "Dự đoán lưu lượng (Forecasting)",
@@ -911,11 +979,11 @@ class PredictionPage(QScrollArea):
         )
         panel = Panel(
             "Xu hướng ngắn hạn",
-            "Hai target model dự báo theo từng giây và mức rủi ro tương ứng",
+            "Mức tải theo ngưỡng p95/p99 của tập train; không phải nhãn tấn công IDS",
             badge,
         )
 
-        headers = ["Thời điểm", "Throughput", "Packet rate", "Rủi ro", "Tăng trưởng"]
+        headers = ["Thời điểm", "Throughput", "Packet rate", "Mức tải", "Tăng trưởng"]
         rows: list[list[str]] = []
 
         table = QTableWidget(len(rows), len(headers))
@@ -1065,7 +1133,7 @@ class PredictionPage(QScrollArea):
 
         combo_specs = [
             ("Mô hình AI:", "model_combo", [("Random Forest (Mininet lab)", "random_forest")]),
-            ("Khoảng dự đoán:", "horizon_combo", [("3 giây tới", 3), ("5 giây tới", 5), ("10 giây tới", 10)]),
+            ("Khoảng dự đoán:", "horizon_combo", [(f"{seconds} giây tới", seconds) for seconds in (3, 5, 10, 15, 30)]),
             ("Chu kỳ cập nhật:", "interval_combo", [("Realtime 1 giây", 1_000), ("2 giây", 2_000), ("5 giây", 5_000)]),
             ("Độ nhạy:", "sensitivity_combo", [("Theo p95/p99 của train", "train_thresholds")]),
         ]
@@ -1153,9 +1221,12 @@ class PredictionPage(QScrollArea):
             telemetry_started = bool(latest.get("telemetry_started", True))
             total_mbps = float(latest["bytes_per_second"]) * 8 / 1_000_000
             packets_per_second = float(latest["packets_per_second"])
+            self._current_mbps = total_mbps
+            self._current_pps = packets_per_second
             source_label = (
                 "Chờ traffic" if not telemetry_started
                 else "Mininet idle" if self._latest_idle
+                else "Mininet gần nhất" if latest.get("estimated")
                 else "Mininet live"
             )
             self.metric_cards[0].set_data(f"{total_mbps:.3f} Mbps", source_label, total_mbps)
@@ -1183,8 +1254,10 @@ class PredictionPage(QScrollArea):
         self._last_snapshot = snapshot
         if snapshot.available:
             total_mbps = snapshot.incoming_mbps + snapshot.outgoing_mbps
+            self._current_mbps = total_mbps
+            self._current_pps = snapshot.incoming_pps + snapshot.outgoing_pps
             self.metric_cards[0].set_data(f"{total_mbps:.2f} Mbps", "Máy local", total_mbps)
-            self.metric_cards[2].set_data("—", "Chỉ có trên Mininet", 0)
+            self.metric_cards[2].set_data(f"{self._current_pps:.1f} pps", "Máy local", self._current_pps)
             now = datetime.now().astimezone()
             self.forecast_chart.append_actual(total_mbps, now)
             self.compare_chart.append_actual(total_mbps, now)
@@ -1223,9 +1296,9 @@ class PredictionPage(QScrollArea):
         chart_rows: list[dict] = []
         for row in rows:
             point = dict(row)
-            point["mbps"] = float(row.get("bytes_per_second", 0)) * 8 / 1_000_000
-            point["lower_mbps"] = float(row.get("bytes_per_second_lower", row.get("bytes_per_second", 0))) * 8 / 1_000_000
-            point["upper_mbps"] = float(row.get("bytes_per_second_upper", row.get("bytes_per_second", 0))) * 8 / 1_000_000
+            point["mbps"] = float(point.get("bytes_per_second", 0)) * 8 / 1_000_000
+            point["lower_mbps"] = float(point.get("bytes_per_second_lower", row.get("bytes_per_second", 0))) * 8 / 1_000_000
+            point["upper_mbps"] = float(point.get("bytes_per_second_upper", row.get("bytes_per_second", 0))) * 8 / 1_000_000
             chart_rows.append(point)
         mbps = [float(row["mbps"]) for row in chart_rows]
         packets = [float(row.get("packets_per_second", 0)) for row in chart_rows]
@@ -1233,11 +1306,19 @@ class PredictionPage(QScrollArea):
         self.forecast_chart.set_forecast(chart_rows)
         self.compare_chart.set_forecast(chart_rows)
         horizon = int(payload.get("horizon", self.forecast_horizon))
-        self.metric_cards[1].set_data(f"{mbps[-1]:.3f} Mbps", f"AI +{horizon} giây", mbps[-1])
+        _icon, _color, tp_delta = _trend_direction(self._current_mbps, mbps[-1], 0.0005)
+        self.metric_cards[1].set_data(f"{mbps[-1]:.3f} Mbps", f"{tp_delta} (+{horizon}s)", mbps[-1])
         self.metric_cards[3].set_data(risk, "p95/p99 train", {"LOW": 20, "MEDIUM": 60, "HIGH": 100}.get(risk, 0))
         warning = int(risk in {"MEDIUM", "HIGH"})
         self.metric_cards[4].set_data(str(warning), "Dự báo sớm", warning * 100)
-        self.summary_card.update_forecast(payload, mbps[-1], packets[-1], risk)
+        self.summary_card.update_forecast(
+            payload,
+            mbps[-1],
+            packets[-1],
+            risk,
+            current_mbps=self._current_mbps,
+            current_pps=self._current_pps,
+        )
         model_version = str(payload.get("model_version", "traffic-forecast"))
         self.ai_badge.setText(
             f"●  AI ONLINE • {model_version} • MININET IDLE"
@@ -1257,20 +1338,22 @@ class PredictionPage(QScrollArea):
     def _update_trend_table(self, rows: list[dict], payload: dict) -> None:
         self.trend_badge.setText(f"{len(rows)} mốc")
         self.trend_table.setRowCount(len(rows))
-        previous = None
+        previous = self._current_mbps
         for row_index, row in enumerate(rows):
-            timestamp = str(row.get("timestamp", ""))[11:19]
+            timestamp = _parse_timestamp(row.get("timestamp")).strftime("%H:%M:%S")
             mbps = float(row.get("mbps", 0))
             pps = float(row.get("packets_per_second", 0))
-            growth = 0.0 if previous in (None, 0) else (mbps - previous) * 100 / previous
+            _ico, growth_color, growth_text = _trend_direction(previous, mbps, 0.0005)
             previous = mbps
             point_risk = self._risk_for_row(row, payload)
-            values = [timestamp, f"{mbps:.3f} Mbps", f"{pps:.1f} pps", point_risk, f"{growth:+.1f}%"]
+            values = [timestamp, f"{mbps:.3f} Mbps", f"{pps:.1f} pps", point_risk, growth_text]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if column == 3:
                     item.setForeground(QColor({"LOW": "#34D399", "MEDIUM": "#FBBF24", "HIGH": "#FF5B79"}.get(value, "#FFFFFF")))
+                elif column == 4:
+                    item.setForeground(QColor(growth_color))
                 self.trend_table.setItem(row_index, column, item)
             self.trend_table.setRowHeight(row_index, 34)
 
@@ -1316,7 +1399,7 @@ class PredictionPage(QScrollArea):
                 alert_type = f"Packet rate vượt {threshold_name}"
                 value_text = f"{value:.1f} pps"
                 threshold_text = f"{threshold:.1f} pps"
-            timestamp = str(row.get("timestamp", ""))[11:19]
+            timestamp = _parse_timestamp(row.get("timestamp")).strftime("%H:%M:%S")
             new_alert = [
                 timestamp,
                 alert_type,

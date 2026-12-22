@@ -55,6 +55,13 @@ class LiveDetectionTest(unittest.TestCase):
             server.live_service._heartbeat_tick()
             history = server.live_service.traffic_history()
             self.assertEqual(len(history), 2)
+            self.assertFalse(history[-1]["idle"])
+            self.assertTrue(history[-1]["estimated"])
+            self.assertEqual(history[-1]["packets_per_second"], history[0]["packets_per_second"])
+
+            server.live_service._last_ingest_at = time.monotonic() - 4
+            server.live_service._heartbeat_tick()
+            history = server.live_service.traffic_history()
             self.assertTrue(history[-1]["idle"])
             self.assertEqual(history[-1]["packets_per_second"], 0)
 

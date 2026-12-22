@@ -19,6 +19,7 @@ class LiveDetectionService(QObject):
 
     ACTIVE_FLOW_TTL_SECONDS = 5.0
     HEARTBEAT_INTERVAL_MS = 1_000
+    RATE_SAMPLE_TTL_SECONDS = 3.0
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -31,6 +32,7 @@ class LiveDetectionService(QObject):
         self._flow_counters: dict[str, tuple[int, float, float]] = {}
         self._flow_seen_at: dict[str, float] = {}
         self._last_ingest_at = 0.0
+        self._latest_rate: dict[str, float] | None = None
         self._telemetry_started = False
         self._heartbeat_timer = QTimer(self)
         self._heartbeat_timer.setInterval(self.HEARTBEAT_INTERVAL_MS)
@@ -144,6 +146,11 @@ class LiveDetectionService(QObject):
         }
         with self._lock:
             self._traffic_points.append(point)
+            self._latest_rate = {
+                "packets_per_second": packets_per_second,
+                "bytes_per_second": bytes_per_second,
+            }
+            self._last_ingest_at = time.monotonic()
         return results
 
     def _heartbeat_tick(self) -> None:
@@ -152,13 +159,22 @@ class LiveDetectionService(QObject):
         with self._lock:
             if now - self._last_ingest_at < self.HEARTBEAT_INTERVAL_MS / 1000 * 0.75:
                 return
+            recent_rate = (
+                self._latest_rate
+                if now - self._last_ingest_at < self.RATE_SAMPLE_TTL_SECONDS
+                and self._latest_rate is not None
+                and any(value > 0 for value in self._latest_rate.values())
+                else None
+            )
             point = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "packets_per_second": 0.0,
-                "bytes_per_second": 0.0,
-                "idle": True,
+                "packets_per_second": float(recent_rate["packets_per_second"]) if recent_rate else 0.0,
+                "bytes_per_second": float(recent_rate["bytes_per_second"]) if recent_rate else 0.0,
+                "idle": recent_rate is None,
                 "telemetry_started": self._telemetry_started,
             }
+            if recent_rate is not None:
+                point["estimated"] = True
             self._traffic_points.append(point)
             active_flows = sum(
                 seen_at >= now - self.ACTIVE_FLOW_TTL_SECONDS

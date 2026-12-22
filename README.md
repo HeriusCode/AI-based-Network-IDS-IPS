@@ -7,9 +7,26 @@ có hai mô hình:
 - `detection`: phân loại nhị phân `BENIGN` / `ATTACK`.
 - `prediction`: phân loại đa lớp để dự đoán loại tấn công cụ thể.
 
-> Bản model đang triển khai cho demo Mininet được train lại bằng dữ liệu thu từ
-> chính packet extractor của Traffic Generator. CIC-IDS2018 vẫn được giữ làm
-> dữ liệu nền với trọng số thấp. Xem `results/mininet_training_report.md`.
+> Detector vận hành mặc định được train cân bằng trên CIC-IDS2017, CIC-IDS2018
+> và dữ liệu từ packet extractor Mininet. Threshold được calibration theo
+> false-positive của từng miền, tránh đưa BENIGN vào bộ phân loại họ tấn công.
+
+## Operational binary detector
+
+Train model ứng viên, giữ riêng model đang triển khai để kiểm tra trước:
+
+```powershell
+.venv\Scripts\python.exe src/train_operational_detection.py
+```
+
+Artifact và báo cáo:
+
+- `models/detection_model_candidate.joblib`
+- `results/operational_detection_metrics.json`
+
+Sau khi kiểm tra CIC2017/2018 và Mininet đạt yêu cầu, chép candidate thành
+`models/detection_model.joblib` rồi khởi động lại API. Model hiện tại có version
+`cic17-18-mininet-binary-1` và threshold được lưu ngay trong bundle.
 
 ## Mininet lab retraining
 
@@ -20,15 +37,15 @@ python src/collect_mininet_lab.py --runs 8 --duration 5
 python src/collect_mininet_lab.py --runs 24 --run-offset 8 --scenarios NORMAL --append
 ```
 
-Train ba artifact và đánh giá theo session độc lập:
+Train artifact lab và đánh giá theo session độc lập:
 
 ```powershell
 .venv\Scripts\python.exe src/train_mininet_lab.py
 ```
 
-Các model CIC cũ được sao lưu một lần trong `models/baseline_cic/`. Model mới:
+Các model CIC cũ được sao lưu một lần trong `models/baseline_cic/`. Artifact lab:
 
-- `detection_model.joblib`: BENIGN/ATTACK, version `mininet-lab-1`.
+- `detection_model_mininet.joblib`: BENIGN/ATTACK lab-only; không ghi đè detector vận hành.
 - `attack_type_model.joblib`: năm loại kịch bản lab.
 - `traffic_forecast.joblib`: dự báo packets/s và bytes/s theo bước 1 giây.
 

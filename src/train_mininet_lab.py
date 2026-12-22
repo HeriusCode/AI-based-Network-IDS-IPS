@@ -70,6 +70,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--flows", type=Path, default=Path("data/mininet/lab_flows.jsonl"))
     parser.add_argument("--series", type=Path, default=Path("data/mininet/lab_series.csv"))
     parser.add_argument("--cic-data", type=Path, default=PROCESSED_DATA)
+    parser.add_argument(
+        "--detection-model", type=Path,
+        default=Path("models/detection_model_mininet.joblib"),
+        help="Model lab-only; không ghi đè detector vận hành CIC2017/2018.",
+    )
     parser.add_argument("--cic-rows", type=int, default=4000)
     parser.add_argument("--trees", type=int, default=300)
     parser.add_argument("--random-state", type=int, default=42)
@@ -253,7 +258,8 @@ def train_detection(
         "decision_threshold": float(threshold),
         "training_sources": {"mininet_rows": int(len(train)), "cic_rows": int(cic_rows)},
     }
-    joblib.dump(bundle, MODEL_DIR / "detection_model.joblib")
+    args.detection_model.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, args.detection_model)
     metrics = {
         "created_at": created_at,
         "train_rows": int(len(train)),

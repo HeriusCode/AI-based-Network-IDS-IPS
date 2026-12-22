@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QComboBox,
@@ -35,6 +35,21 @@ legend = legend_chip
 
 
 RULES: list[list[str]] = []
+
+
+def _mitigation_packet_totals(rules: list[dict]) -> tuple[int, int]:
+    """Return cumulative packets matched by block and rate-limit rules."""
+    blocked = sum(
+        max(0, int(rule.get("packet_count", 0) or 0))
+        for rule in rules
+        if rule.get("action") in {"block_ip", "block_flow"}
+    )
+    limited = sum(
+        max(0, int(rule.get("packet_count", 0) or 0))
+        for rule in rules
+        if rule.get("action") == "rate_limit"
+    )
+    return blocked, limited
 
 
 class MitigationChart(QWidget):
@@ -374,6 +389,10 @@ class MitigationPage(QScrollArea):
             self.mitigation_service.action_completed.connect(self._action_completed)
             self.mitigation_service.error.connect(self._service_error)
             self.mitigation_service.refresh_async()
+            self.refresh_timer = QTimer(self)
+            self.refresh_timer.setInterval(2_000)
+            self.refresh_timer.timeout.connect(self.mitigation_service.refresh_async)
+            self.refresh_timer.start()
 
     def _rules_panel(self) -> Panel:
         self.rules_badge = QLabel("0 rules")
@@ -700,15 +719,19 @@ class MitigationPage(QScrollArea):
         self._render_rules(rules)
         self._render_audit(audit)
         active = sum(rule.get("status") == "active" for rule in rules)
-        blocked = sum(
+        blocking_rules = sum(
             rule.get("status") == "active" and rule.get("action") in {"block_ip", "block_flow"}
             for rule in rules
         )
-        limited = sum(rule.get("status") == "active" and rule.get("action") == "rate_limit" for rule in rules)
+        limiting_rules = sum(
+            rule.get("status") == "active" and rule.get("action") == "rate_limit"
+            for rule in rules
+        )
+        blocked_packets, limited_packets = _mitigation_packet_totals(rules)
         values = (
             (str(active), "OpenFlow", active),
-            (str(blocked), "rules", blocked),
-            (str(limited), "meters", limited),
+            (f"{blocked_packets:,} gói", f"{blocking_rules} rules", blocked_packets),
+            (f"{limited_packets:,} gói", f"{limiting_rules} meters", limited_packets),
             (str(len(audit)), "audit", len(audit)),
             ("100%" if connected else "—", "OVS", 100 if connected else 0),
         )

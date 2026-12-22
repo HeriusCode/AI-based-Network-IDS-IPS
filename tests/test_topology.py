@@ -60,6 +60,14 @@ class TopologyMappingTest(unittest.TestCase):
         }
 
         self.assertEqual(topology._blocked_ips_from_snapshot(snapshot), {"10.0.0.1", "10.0.0.2"})
+        self.assertEqual(
+            topology._mitigated_ips_from_snapshot(snapshot),
+            {
+                "10.0.0.1": "blocked",
+                "10.0.0.2": "blocked",
+                "10.0.0.3": "rate_limited",
+            },
+        )
 
 
 if __name__ == "__main__":

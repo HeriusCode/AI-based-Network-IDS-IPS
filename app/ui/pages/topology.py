@@ -78,6 +78,25 @@ def _blocked_ips_from_snapshot(snapshot: object) -> set[str]:
     return blocked
 
 
+def _mitigated_ips_from_snapshot(snapshot: object) -> dict[str, str]:
+    """Map sources with active enforcement to blocked or rate-limited state."""
+    if not isinstance(snapshot, dict):
+        return {}
+    result: dict[str, str] = {}
+    for rule in snapshot.get("rules", []):
+        if not isinstance(rule, dict) or rule.get("status") != "active":
+            continue
+        source_ip = str(rule.get("source_ip") or "").strip()
+        action = str(rule.get("action") or "")
+        if not source_ip:
+            continue
+        if action in {"block_ip", "block_flow"}:
+            result[source_ip] = "blocked"
+        elif action == "rate_limit" and result.get(source_ip) != "blocked":
+            result[source_ip] = "rate_limited"
+    return result
+
+
 def _load_operating_system_topology(snapshot: NetworkSnapshot) -> None:
     """Replace all demo topology data with interfaces reported by the OS."""
     global DEVICES, DEVICE_TRAFFIC_SERIES, TOPOLOGY_LINKS
@@ -350,7 +369,7 @@ class TopologyCanvas(QWidget):
         self._node_drag_key = ""
         self._node_drag_origin: QPointF | None = None
         self._node_position_origin = QPointF()
-        self.blocked_nodes: set[str] = set()
+        self.mitigated_nodes: dict[str, str] = {}
         self._animation_phase = 0.0
         self._animation_timer = QTimer(self)
         self._animation_timer.setInterval(45)
@@ -364,7 +383,10 @@ class TopologyCanvas(QWidget):
             self.update()
 
     def set_blocked_nodes(self, keys: set[str]) -> None:
-        self.blocked_nodes = set(keys)
+        self.set_mitigated_nodes({key: "blocked" for key in keys})
+
+    def set_mitigated_nodes(self, states: dict[str, str]) -> None:
+        self.mitigated_nodes = dict(states)
         self.update()
 
     def zoom_in(self) -> None:
@@ -522,31 +544,47 @@ class TopologyCanvas(QWidget):
             painter.setPen(QPen(QColor(color_str), max(2, int(thickness * scale)), style))
             painter.drawLine(start, end)
 
-            is_blocked = source in self.blocked_nodes or target in self.blocked_nodes
+            source_state = self.mitigated_nodes.get(source)
+            target_state = self.mitigated_nodes.get(target)
+            mitigation_state = source_state or target_state
             is_online = (
                 device_status.get(source) == "Trực tuyến"
                 and device_status.get(target) == "Trực tuyến"
             )
-            if is_blocked:
-                painter.setPen(QPen(QColor(255, 91, 121, 150), max(2, int(2.6 * scale))))
+            if mitigation_state:
+                marker_color = QColor("#FF5B79" if mitigation_state == "blocked" else "#FBBF24")
+                overlay_color = QColor(marker_color)
+                overlay_color.setAlpha(150)
+                painter.setPen(QPen(overlay_color, max(2, int(2.6 * scale))))
                 painter.drawLine(start, end)
-                if source in self.blocked_nodes and target in self.blocked_nodes:
+                if source_state and target_state:
                     marker_ratio = 0.5
-                elif source in self.blocked_nodes:
+                elif source_state:
                     marker_ratio = 0.24
                 else:
                     marker_ratio = 0.76
                 marker = start + (end - start) * marker_ratio
                 cross_size = max(6.0, 8.0 * scale)
-                painter.setPen(QPen(QColor("#FF5B79"), max(2.2, 2.8 * scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                painter.drawLine(
-                    QPointF(marker.x() - cross_size, marker.y() - cross_size),
-                    QPointF(marker.x() + cross_size, marker.y() + cross_size),
-                )
-                painter.drawLine(
-                    QPointF(marker.x() + cross_size, marker.y() - cross_size),
-                    QPointF(marker.x() - cross_size, marker.y() + cross_size),
-                )
+                painter.setPen(QPen(marker_color, max(2.2, 2.8 * scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                if mitigation_state == "blocked":
+                    painter.drawLine(
+                        QPointF(marker.x() - cross_size, marker.y() - cross_size),
+                        QPointF(marker.x() + cross_size, marker.y() + cross_size),
+                    )
+                    painter.drawLine(
+                        QPointF(marker.x() + cross_size, marker.y() - cross_size),
+                        QPointF(marker.x() - cross_size, marker.y() + cross_size),
+                    )
+                else:
+                    painter.setBrush(QColor(20, 18, 46, 235))
+                    painter.drawEllipse(marker, cross_size, cross_size)
+                    painter.setFont(QFont("Segoe UI", max(7, int(9 * scale)), QFont.Weight.Bold))
+                    painter.drawText(
+                        QRectF(marker.x() - cross_size, marker.y() - cross_size,
+                               cross_size * 2, cross_size * 2),
+                        Qt.AlignmentFlag.AlignCenter,
+                        "R",
+                    )
             elif is_online:
                 packet_color = QColor("#67E8F9" if style == Qt.PenStyle.SolidLine else "#C4B5FD")
                 packet_color.setAlpha(235)
@@ -721,7 +759,7 @@ class TopologyPage(QScrollArea):
         self.mitigation_service = mitigation_service
         self._source = "operating-system"
         self._expanded = False
-        self._blocked_ips: set[str] = set()
+        self._mitigated_ips: dict[str, str] = {}
         self._last_snapshot = self.collector.sample()
         _load_operating_system_topology(self._last_snapshot)
 
@@ -1177,15 +1215,16 @@ class TopologyPage(QScrollArea):
         QTimer.singleShot(0, self.canvas.update)
 
     def _mitigation_snapshot_changed(self, snapshot: object) -> None:
-        self._blocked_ips = _blocked_ips_from_snapshot(snapshot)
+        self._mitigated_ips = _mitigated_ips_from_snapshot(snapshot)
         self._sync_blocked_nodes()
 
     def _sync_blocked_nodes(self) -> None:
-        blocked_keys = {
-            device.key for device in DEVICES
-            if device.ip not in {"", "—"} and device.ip in self._blocked_ips
+        mitigated_keys = {
+            device.key: self._mitigated_ips[device.ip]
+            for device in DEVICES
+            if device.ip not in {"", "—"} and device.ip in self._mitigated_ips
         }
-        self.canvas.set_blocked_nodes(blocked_keys)
+        self.canvas.set_mitigated_nodes(mitigated_keys)
 
     def refresh_topology_data(self) -> None:
         if self.mitigation_service is not None:

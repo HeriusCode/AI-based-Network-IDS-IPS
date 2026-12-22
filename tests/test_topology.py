@@ -49,6 +49,18 @@ class TopologyMappingTest(unittest.TestCase):
         self.assertIn("VMware Network Adapter VMnet8", names)
         self.assertTrue(any(link[0] == "local-host" and link[1] == "os-ken" for link in topology.TOPOLOGY_LINKS))
 
+    def test_only_active_block_rules_mark_hosts_as_blocked(self) -> None:
+        snapshot = {
+            "rules": [
+                {"status": "active", "action": "block_ip", "source_ip": "10.0.0.1"},
+                {"status": "active", "action": "block_flow", "source_ip": "10.0.0.2"},
+                {"status": "active", "action": "rate_limit", "source_ip": "10.0.0.3"},
+                {"status": "expired", "action": "block_ip", "source_ip": "10.0.0.4"},
+            ]
+        }
+
+        self.assertEqual(topology._blocked_ips_from_snapshot(snapshot), {"10.0.0.1", "10.0.0.2"})
+
 
 if __name__ == "__main__":
     unittest.main()

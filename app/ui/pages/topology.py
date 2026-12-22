@@ -62,6 +62,22 @@ DEVICE_TRAFFIC_SERIES: dict[str, tuple[list[tuple[list[float], str]], int, str, 
 TOPOLOGY_LINKS: list[tuple[str, str, str, Qt.PenStyle, str, float]] = []
 
 
+def _blocked_ips_from_snapshot(snapshot: object) -> set[str]:
+    """Return sources currently blocked by active OpenFlow IPS rules."""
+    if not isinstance(snapshot, dict):
+        return set()
+    blocked: set[str] = set()
+    for rule in snapshot.get("rules", []):
+        if not isinstance(rule, dict):
+            continue
+        if rule.get("status") != "active" or rule.get("action") not in {"block_ip", "block_flow"}:
+            continue
+        source_ip = str(rule.get("source_ip") or "").strip()
+        if source_ip:
+            blocked.add(source_ip)
+    return blocked
+
+
 def _load_operating_system_topology(snapshot: NetworkSnapshot) -> None:
     """Replace all demo topology data with interfaces reported by the OS."""
     global DEVICES, DEVICE_TRAFFIC_SERIES, TOPOLOGY_LINKS
@@ -334,7 +350,22 @@ class TopologyCanvas(QWidget):
         self._node_drag_key = ""
         self._node_drag_origin: QPointF | None = None
         self._node_position_origin = QPointF()
+        self.blocked_nodes: set[str] = set()
+        self._animation_phase = 0.0
+        self._animation_timer = QTimer(self)
+        self._animation_timer.setInterval(45)
+        self._animation_timer.timeout.connect(self._advance_animation)
+        self._animation_timer.start()
         self.setMouseTracking(True)
+
+    def _advance_animation(self) -> None:
+        self._animation_phase = (self._animation_phase + 0.012) % 1.0
+        if self.isVisible():
+            self.update()
+
+    def set_blocked_nodes(self, keys: set[str]) -> None:
+        self.blocked_nodes = set(keys)
+        self.update()
 
     def zoom_in(self) -> None:
         self._set_zoom(self.zoom * 1.15, QPointF(self.width() / 2, self.height() / 2))
@@ -473,6 +504,7 @@ class TopologyCanvas(QWidget):
             )
             for device in DEVICES
         }
+        device_status = {device.key: device.status for device in DEVICES}
 
         # 3. Network Links
         for source, target, color_str, style, text, thickness in TOPOLOGY_LINKS:
@@ -489,6 +521,42 @@ class TopologyCanvas(QWidget):
             # Core link
             painter.setPen(QPen(QColor(color_str), max(2, int(thickness * scale)), style))
             painter.drawLine(start, end)
+
+            is_blocked = source in self.blocked_nodes or target in self.blocked_nodes
+            is_online = (
+                device_status.get(source) == "Trực tuyến"
+                and device_status.get(target) == "Trực tuyến"
+            )
+            if is_blocked:
+                painter.setPen(QPen(QColor(255, 91, 121, 150), max(2, int(2.6 * scale))))
+                painter.drawLine(start, end)
+                if source in self.blocked_nodes and target in self.blocked_nodes:
+                    marker_ratio = 0.5
+                elif source in self.blocked_nodes:
+                    marker_ratio = 0.24
+                else:
+                    marker_ratio = 0.76
+                marker = start + (end - start) * marker_ratio
+                cross_size = max(6.0, 8.0 * scale)
+                painter.setPen(QPen(QColor("#FF5B79"), max(2.2, 2.8 * scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(
+                    QPointF(marker.x() - cross_size, marker.y() - cross_size),
+                    QPointF(marker.x() + cross_size, marker.y() + cross_size),
+                )
+                painter.drawLine(
+                    QPointF(marker.x() + cross_size, marker.y() - cross_size),
+                    QPointF(marker.x() - cross_size, marker.y() + cross_size),
+                )
+            elif is_online:
+                packet_color = QColor("#67E8F9" if style == Qt.PenStyle.SolidLine else "#C4B5FD")
+                packet_color.setAlpha(235)
+                painter.setPen(QPen(QColor(255, 255, 255, 150), max(1.0, 0.8 * scale)))
+                painter.setBrush(packet_color)
+                for offset in (0.0, 0.34, 0.68):
+                    ratio = (self._animation_phase + offset) % 1.0
+                    packet = start + (end - start) * ratio
+                    radius = max(2.4, 3.2 * scale)
+                    painter.drawEllipse(packet, radius, radius)
 
             if text:
                 center = (start + end) / 2
@@ -652,12 +720,15 @@ class TopologyPage(QScrollArea):
         self.collector = NetworkMetricsCollector()
         self.mitigation_service = mitigation_service
         self._source = "operating-system"
+        self._expanded = False
+        self._blocked_ips: set[str] = set()
         self._last_snapshot = self.collector.sample()
         _load_operating_system_topology(self._last_snapshot)
 
         content = QWidget()
         content.setObjectName("topologyContent")
         root = QVBoxLayout(content)
+        self._root_layout = root
         root.setContentsMargins(16, 12, 16, 16)
         root.setSpacing(12)
 
@@ -670,16 +741,16 @@ class TopologyPage(QScrollArea):
         intro = QVBoxLayout()
         intro.setSpacing(2)
 
-        heading = QLabel("Sơ đồ mạng")
-        heading.setObjectName("topologyHeading")
-        intro.addWidget(heading)
+        self.heading = QLabel("Sơ đồ mạng")
+        self.heading.setObjectName("topologyHeading")
+        intro.addWidget(self.heading)
 
-        subtitle = QLabel(
+        self.subtitle = QLabel(
             "Kéo thả từng thẻ để sắp xếp • Kéo nền để di chuyển • Lăn chuột để zoom"
         )
-        subtitle.setObjectName("topologySubtitle")
-        subtitle.setWordWrap(True)
-        intro.addWidget(subtitle)
+        self.subtitle.setObjectName("topologySubtitle")
+        self.subtitle.setWordWrap(True)
+        intro.addWidget(self.subtitle)
         header.addLayout(intro, stretch=1)
 
         self.status_badge = QLabel("●  ĐANG KẾT NỐI MININET / OVS")
@@ -690,9 +761,9 @@ class TopologyPage(QScrollArea):
         )
         header.addWidget(self.status_badge)
 
-        mode_label = QLabel("Chế độ:")
-        mode_label.setStyleSheet("color: #8E8BA7; font-size: 11px; font-weight: 500;")
-        header.addWidget(mode_label)
+        self.mode_label = QLabel("Chế độ:")
+        self.mode_label.setStyleSheet("color: #8E8BA7; font-size: 11px; font-weight: 500;")
+        header.addWidget(self.mode_label)
 
         self.mode_combo = QComboBox()
         self.mode_combo.setObjectName("topologyCombo")
@@ -704,23 +775,24 @@ class TopologyPage(QScrollArea):
         self.mode_combo.setEnabled(False)
         header.addWidget(self.mode_combo)
 
-        arrange = QPushButton("Đặt lại bố cục")
-        arrange.setObjectName("arrangeButton")
-        arrange.setIcon(icon("refresh", "#FFFFFF", 14))
-        header.addWidget(arrange)
+        self.arrange_button = QPushButton("Đặt lại bố cục")
+        self.arrange_button.setObjectName("arrangeButton")
+        self.arrange_button.setIcon(icon("refresh", "#FFFFFF", 14))
+        header.addWidget(self.arrange_button)
 
-        zoom_out = QPushButton("-")
-        zoom_out.setObjectName("topologyTool")
-        header.addWidget(zoom_out)
+        self.zoom_out_button = QPushButton("-")
+        self.zoom_out_button.setObjectName("topologyTool")
+        header.addWidget(self.zoom_out_button)
 
-        zoom_in = QPushButton("+")
-        zoom_in.setObjectName("topologyTool")
-        header.addWidget(zoom_in)
+        self.zoom_in_button = QPushButton("+")
+        self.zoom_in_button.setObjectName("topologyTool")
+        header.addWidget(self.zoom_in_button)
 
-        expand = QPushButton()
-        expand.setObjectName("topologyTool")
-        expand.setIcon(icon("expand", "#A78BFA", 14))
-        header.addWidget(expand)
+        self.expand_button = QPushButton()
+        self.expand_button.setObjectName("topologyTool")
+        self.expand_button.setIcon(icon("expand", "#A78BFA", 14))
+        self.expand_button.setToolTip("Mở rộng sơ đồ")
+        header.addWidget(self.expand_button)
 
         root.addLayout(header)
 
@@ -753,25 +825,30 @@ class TopologyPage(QScrollArea):
 
         self.canvas = TopologyCanvas()
         self.canvas.node_selected.connect(lambda k: self.select_device(k, source="canvas"))
-        arrange.clicked.connect(self._reset_canvas_layout)
-        zoom_out.clicked.connect(self.canvas.zoom_out)
-        zoom_in.clicked.connect(self.canvas.zoom_in)
-        expand.clicked.connect(self._reset_canvas_layout)
+        self.arrange_button.clicked.connect(self._reset_canvas_layout)
+        self.zoom_out_button.clicked.connect(self.canvas.zoom_out)
+        self.zoom_in_button.clicked.connect(self.canvas.zoom_in)
+        self.expand_button.clicked.connect(self._toggle_expanded)
         upper.addWidget(self.canvas, 0, 0)
 
-        upper.addWidget(self._device_panel(), 0, 1)
+        self.device_panel = self._device_panel()
+        upper.addWidget(self.device_panel, 0, 1)
         self.canvas.node_moved.connect(self._node_moved)
+        self.upper_layout = upper
         upper.setColumnStretch(0, 68)
         upper.setColumnStretch(1, 32)
         root.addLayout(upper)
+        root.setStretch(2, 1)
 
         # ---------------------------------------------------------------------
         # 4. ROW 3: BẢNG THIẾT BỊ (58%) & BIỂU ĐỒ LƯU LƯỢNG (42%)
         # ---------------------------------------------------------------------
         lower = QGridLayout()
         lower.setSpacing(12)
-        lower.addWidget(self._device_table_panel(), 0, 0)
-        lower.addWidget(self._device_traffic_panel(), 0, 1)
+        self.device_table_panel = self._device_table_panel()
+        self.device_traffic_panel = self._device_traffic_panel()
+        lower.addWidget(self.device_table_panel, 0, 0)
+        lower.addWidget(self.device_traffic_panel, 0, 1)
         lower.setColumnStretch(0, 58)
         lower.setColumnStretch(1, 42)
         root.addLayout(lower)
@@ -787,6 +864,11 @@ class TopologyPage(QScrollArea):
         if self.mitigation_service is not None:
             self.mitigation_service.topology_changed.connect(self._topology_changed)
             self.mitigation_service.topology_error.connect(self._topology_failed)
+            self.mitigation_service.snapshot_changed.connect(self._mitigation_snapshot_changed)
+            self.ips_timer = QTimer(self)
+            self.ips_timer.timeout.connect(self.mitigation_service.refresh_async)
+            self.ips_timer.start(4_000)
+            QTimer.singleShot(700, self.mitigation_service.refresh_async)
             QTimer.singleShot(0, self.refresh_topology_data)
 
     # -------------------------------------------------------------------------
@@ -1057,6 +1139,54 @@ class TopologyPage(QScrollArea):
         self.minimap.node_positions.clear()
         self.minimap.update()
 
+    def _toggle_expanded(self) -> None:
+        self._expanded = not self._expanded
+        secondary_widgets = [
+            self.heading,
+            self.subtitle,
+            self.status_badge,
+            self.mode_label,
+            self.mode_combo,
+            self.arrange_button,
+            *self.metric_cards,
+            self.device_panel,
+            self.device_table_panel,
+            self.device_traffic_panel,
+        ]
+        for widget in secondary_widgets:
+            widget.setVisible(not self._expanded)
+
+        if self._expanded:
+            self.upper_layout.setColumnStretch(0, 1)
+            self.upper_layout.setColumnStretch(1, 0)
+            self._root_layout.setContentsMargins(4, 4, 4, 4)
+            self._root_layout.setSpacing(4)
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.canvas.setMinimumHeight(max(520, self.viewport().height() - 54))
+            self.expand_button.setIcon(icon("restore", "#A78BFA", 14))
+            self.expand_button.setToolTip("Thu nhỏ và hiện lại các thành phần")
+        else:
+            self.upper_layout.setColumnStretch(0, 68)
+            self.upper_layout.setColumnStretch(1, 32)
+            self._root_layout.setContentsMargins(16, 12, 16, 16)
+            self._root_layout.setSpacing(12)
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.canvas.setMinimumHeight(440)
+            self.expand_button.setIcon(icon("expand", "#A78BFA", 14))
+            self.expand_button.setToolTip("Mở rộng sơ đồ")
+        QTimer.singleShot(0, self.canvas.update)
+
+    def _mitigation_snapshot_changed(self, snapshot: object) -> None:
+        self._blocked_ips = _blocked_ips_from_snapshot(snapshot)
+        self._sync_blocked_nodes()
+
+    def _sync_blocked_nodes(self) -> None:
+        blocked_keys = {
+            device.key for device in DEVICES
+            if device.ip not in {"", "—"} and device.ip in self._blocked_ips
+        }
+        self.canvas.set_blocked_nodes(blocked_keys)
+
     def refresh_topology_data(self) -> None:
         if self.mitigation_service is not None:
             self.mitigation_service.refresh_topology_async()
@@ -1166,6 +1296,7 @@ class TopologyPage(QScrollArea):
             selected_key = DEVICES[0].key if DEVICES else ""
         self.selected_key = selected_key
         self.canvas.selected = selected_key
+        self._sync_blocked_nodes()
         self.canvas.update()
         self.minimap.selected = selected_key
         self.minimap.update()

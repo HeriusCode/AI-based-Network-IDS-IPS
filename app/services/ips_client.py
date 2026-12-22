@@ -155,3 +155,7 @@ class IpsClient:
         self.connect()
         return self._request("DELETE", f"/api/ips/rules/{rule_id}")
 
+    def clear_history(self) -> dict:
+        self.connect()
+        return self._request("DELETE", "/api/ips/history")
+

@@ -86,6 +86,14 @@ class MitigationService(QObject):
         self._background(lambda: self.client.delete_rule(rule_id), refresh=True,
                          success_message="Đã gỡ chính sách khỏi Open vSwitch")
 
+    def clear_history_async(self) -> None:
+        """Clear completed rows while preserving every currently active OpenFlow rule."""
+        self._background(
+            self.client.clear_history,
+            refresh=True,
+            success_message="Đã xóa rule hết hạn và nhật ký IPS cũ",
+        )
+
     def block_ip_async(self, source_ip: str, *, reason: str = "Analyst block from detection") -> None:
         def operation() -> None:
             if not self.enabled:

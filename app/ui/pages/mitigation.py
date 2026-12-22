@@ -427,8 +427,9 @@ class MitigationPage(QScrollArea):
         refresh = QPushButton("  Làm mới")
         refresh.setObjectName("smallMonitorButton")
         refresh.setIcon(icon("refresh", "#FFFFFF", 13))
+        refresh.setToolTip("Xóa rule đã hết hạn và nhật ký cũ; giữ nguyên rule đang hoạt động")
         if self.mitigation_service is not None:
-            refresh.clicked.connect(self.mitigation_service.refresh_async)
+            refresh.clicked.connect(self.mitigation_service.clear_history_async)
         toolbar.addWidget(refresh)
         panel.box.addLayout(toolbar)
 

@@ -94,6 +94,19 @@ class LiveDetectionTest(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_idle_heartbeat_advances_before_first_flow(self) -> None:
+        server = WebServerController()
+        try:
+            server.live_service._heartbeat_tick()
+            history = server.live_service.traffic_history()
+            self.assertEqual(len(history), 1)
+            self.assertTrue(history[0]["idle"])
+            self.assertFalse(history[0]["telemetry_started"])
+            self.assertEqual(history[0]["packets_per_second"], 0)
+            self.assertEqual(history[0]["bytes_per_second"], 0)
+        finally:
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

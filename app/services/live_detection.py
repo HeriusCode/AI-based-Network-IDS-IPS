@@ -150,8 +150,6 @@ class LiveDetectionService(QObject):
         """Advance live time while Mininet is idle without fabricating a flow."""
         now = time.monotonic()
         with self._lock:
-            if not self._telemetry_started:
-                return
             if now - self._last_ingest_at < self.HEARTBEAT_INTERVAL_MS / 1000 * 0.75:
                 return
             point = {
@@ -159,6 +157,7 @@ class LiveDetectionService(QObject):
                 "packets_per_second": 0.0,
                 "bytes_per_second": 0.0,
                 "idle": True,
+                "telemetry_started": self._telemetry_started,
             }
             self._traffic_points.append(point)
             active_flows = sum(

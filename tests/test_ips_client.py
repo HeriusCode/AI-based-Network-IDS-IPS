@@ -24,6 +24,17 @@ class IpsClientTest(unittest.TestCase):
         request.assert_called_once_with("GET", "/api/ips/health", timeout=1.5)
         popen.assert_not_called()
 
+    def test_clear_history_uses_agent_endpoint(self) -> None:
+        client = IpsClient()
+        client.base_url = "http://127.0.0.1:19000"
+        client.direct_url = client.base_url
+        with patch.object(client, "connect"), patch.object(
+            client, "_request", return_value={"status": "cleared"}
+        ) as request:
+            result = client.clear_history()
+        self.assertEqual(result["status"], "cleared")
+        request.assert_called_once_with("DELETE", "/api/ips/history")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from PySide6.QtCore import QThreadPool, Qt
 from PySide6.QtGui import QColor, QPalette
@@ -55,6 +55,7 @@ class DetectionPage(QScrollArea):
         self._selected_detection: list[str] | None = None
         self._live_trend: deque[list[int]] = deque(maxlen=32)
         self._live_model_version = "unknown"
+        self._view_mode = "live"
         self.ai_client = AiClient(timeout=45.0)
         self.thread_pool = QThreadPool.globalInstance()
         self._csv_worker: DetectionCsvWorker | None = None
@@ -154,13 +155,13 @@ class DetectionPage(QScrollArea):
         trend_extra_lay.setSpacing(8)
         trend_extra_lay.addWidget(legend_chip("#60A5FA", "Bình thường"))
         trend_extra_lay.addWidget(legend_chip("#FF5B79", "Bất thường"))
-        trend_badge = QLabel("24 giờ qua")
-        trend_badge.setObjectName("panelChip")
-        trend_badge.setStyleSheet(
+        self.trend_badge = QLabel("32 giây gần nhất")
+        self.trend_badge.setObjectName("panelChip")
+        self.trend_badge.setStyleSheet(
             "color: #C4B5FD; background: rgba(139, 92, 246, 0.15); "
             "border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 6px; padding: 2px 7px; font-size: 11px; font-weight: 700;"
         )
-        trend_extra_lay.addWidget(trend_badge)
+        trend_extra_lay.addWidget(self.trend_badge)
 
         trend_panel = Panel(
             "Xu hướng phát hiện bất thường theo thời gian",
@@ -729,6 +730,7 @@ class DetectionPage(QScrollArea):
         )
         if not path:
             return
+        self._view_mode = "csv_loading"
         self.import_button.setEnabled(False)
         self.import_button.setText("  Đang phân tích...")
         self.ai_badge.setText("●  AI ĐANG PHÂN TÍCH 0 FLOW")
@@ -743,12 +745,15 @@ class DetectionPage(QScrollArea):
         self.ai_badge.setText(f"●  ĐANG PHÂN TÍCH {processed:,}/{maximum:,} FLOW")
 
     def _analysis_failed(self, message: str) -> None:
+        self._view_mode = "live"
         self.import_button.setEnabled(True)
         self.import_button.setText("  Chọn CSV kiểm thử")
         self.ai_badge.setText("●  PHÂN TÍCH THẤT BẠI")
         QMessageBox.critical(self, "Không thể phân tích CSV", message)
 
     def _analysis_completed(self, result: dict) -> None:
+        self._view_mode = "csv"
+        self.trend_badge.setText("Mẫu CSV đã phân tích")
         DETECTIONS.clear()
         PORT_MAPPINGS.clear()
         ATTACK_DESCRIPTIONS.clear()
@@ -827,6 +832,12 @@ class DetectionPage(QScrollArea):
     def _live_changed(self, _flow: dict) -> None:
         if self.live_service is None:
             return
+        if self._view_mode in {"csv", "csv_loading"} and bool(_flow.get("idle")):
+            return
+        if self._view_mode == "csv_loading":
+            return
+        self._view_mode = "live"
+        self.trend_badge.setText("32 giây gần nhất")
         active_snapshot = getattr(self.live_service, "active_snapshot", None)
         flows = active_snapshot() if callable(active_snapshot) else self.live_service.snapshot()
         DETECTIONS.clear()
@@ -882,6 +893,11 @@ class DetectionPage(QScrollArea):
         self.trend_chart.series[0][0][:] = [item[0] for item in points]
         self.trend_chart.series[1][0][:] = [item[1] for item in points]
         self.trend_chart.maximum = max(1, int(max(max(item) for item in points) * 1.2))
+        now = datetime.now()
+        self.trend_chart.labels = [
+            (now - timedelta(seconds=31 - round(index * 31 / 6))).strftime("%H:%M:%S")
+            for index in range(7)
+        ]
         self.trend_chart.update()
         self._update_attack_breakdown(type_counts, attack)
         self.detection_badge.setText(f"{attack:,} phát hiện")

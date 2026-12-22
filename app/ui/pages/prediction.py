@@ -338,8 +338,18 @@ class AdaptiveForecastChart(QWidget):
         super().__init__(parent)
         self.actual: list[tuple[datetime, float]] = []
         self.forecast: list[dict] = []
+        self._pulse = 0.0
+        self._animation_timer = QTimer(self)
+        self._animation_timer.setInterval(70)
+        self._animation_timer.timeout.connect(self._animate)
+        self._animation_timer.start()
         self.setMinimumHeight(240)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def _animate(self) -> None:
+        self._pulse = (self._pulse + 0.06) % 1.0
+        if self.isVisible():
+            self.update()
 
     def append_actual(self, value: float, timestamp: object = None) -> None:
         point_time = _parse_timestamp(timestamp)
@@ -436,8 +446,28 @@ class AdaptiveForecastChart(QWidget):
             path = QPainterPath(points[0])
             for point in points[1:]:
                 path.lineTo(point)
+            area = QPainterPath(path)
+            area.lineTo(points[-1].x(), chart.bottom())
+            area.lineTo(points[0].x(), chart.bottom())
+            area.closeSubpath()
+            gradient = QLinearGradient(0, chart.top(), 0, chart.bottom())
+            gradient.setColorAt(0.0, QColor(59, 130, 246, 80))
+            gradient.setColorAt(1.0, QColor(59, 130, 246, 3))
+            painter.fillPath(area, gradient)
             painter.setPen(QPen(QColor("#3B82F6"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(96, 165, 250, 190))
+            for point in points[-8:]:
+                painter.drawEllipse(point, 2.2, 2.2)
+            tip = points[-1]
+            pulse_radius = 4.0 + 4.0 * self._pulse
+            pulse_color = QColor(96, 165, 250, round(150 * (1.0 - self._pulse)))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(pulse_color, 1.6))
+            painter.drawEllipse(tip, pulse_radius, pulse_radius)
+            painter.setPen(QPen(QColor(96, 165, 250, 80), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(tip.x(), chart.top()), QPointF(tip.x(), chart.bottom()))
 
         if forecast:
             upper = [QPointF(forecast_x_at(moment), y_at(high)) for moment, _value, _low, high in forecast]
@@ -1120,9 +1150,14 @@ class PredictionPage(QScrollArea):
         if history:
             latest = history[-1]
             self._latest_idle = bool(latest.get("idle"))
+            telemetry_started = bool(latest.get("telemetry_started", True))
             total_mbps = float(latest["bytes_per_second"]) * 8 / 1_000_000
             packets_per_second = float(latest["packets_per_second"])
-            source_label = "Mininet idle" if self._latest_idle else "Mininet live"
+            source_label = (
+                "Chờ traffic" if not telemetry_started
+                else "Mininet idle" if self._latest_idle
+                else "Mininet live"
+            )
             self.metric_cards[0].set_data(f"{total_mbps:.3f} Mbps", source_label, total_mbps)
             self.metric_cards[2].set_data(f"{packets_per_second:.1f} pps", source_label, packets_per_second)
             new_points = history
